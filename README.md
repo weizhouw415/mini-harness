@@ -14,30 +14,50 @@ Mini Harness 采用单工具架构。一个 Agent Loop 统一推理、执行和�
 
 ## 启动本地桌面版
 
-在 macOS 或 Windows 的已登录桌面中，先运行 `python -m pip install -e '.[desktop]'`。在环境变量或 `.harness/local.env` 中配置 `HARNESS_API_TOKEN` 和 `HARNESS_WORKER_SECRET`，可以用 `python -c 'import secrets; print(secrets.token_urlsafe(32))'` 各生成一次。然后运行：
+在 macOS 或 Windows 的已登录桌面中，先在家目录下创建虚拟环境并安装。macOS 或 Linux 终端可在仓库根目录运行以下命令。在 Windows 上，虚拟环境的 Python 位于用户目录下的 `.mini-harness\venv\Scripts\python.exe`。
+
+```bash
+mkdir -p "$HOME/.mini-harness"
+python -m venv "$HOME/.mini-harness/venv"
+source "$HOME/.mini-harness/venv/bin/activate"
+export PYTHONPYCACHEPREFIX="$HOME/.mini-harness/cache/python"
+(
+  install_dir=$(mktemp -d "$HOME/.mini-harness/install.XXXXXX") || exit
+  trap 'rm -rf "$install_dir"' EXIT
+  cp -R pyproject.toml harness workers "$install_dir/" &&
+    python -m pip install "${install_dir}[desktop]"
+)
+```
+
+在已激活虚拟环境的终端运行：
 
 ```bash
 mini-harness local
 ```
 
+首次运行 `mini-harness local` 会创建 `~/.mini-harness/` 和所需目录，并在 `data/local.env` 中生成 API Token 和 Worker 密钥。后续启动会沿用文件，显式设置的 `HARNESS_API_TOKEN` 和 `HARNESS_WORKER_SECRET` 环境变量优先。模型供应商和 API 密钥在 Web UI 中配置。
+
+会话数据库、上传文件、任务产物和配置默认保存在 `~/.mini-harness/data/`。可用 `HARNESS_DATA_DIR` 指定其他数据目录，启动器也从该目录读取 `local.env`。已有仓库内 `.harness/` 数据的用户可先停止服务，再将整个目录移到 `~/.mini-harness/data/`。如果目标目录已有数据，应先备份并选择要使用的目录。
+
+本地服务和 Worker 以 `~/.mini-harness/` 为进程工作目录，临时文件放在 `tmp/`。桌面和浏览器 Worker 的任务工作区分别位于 `workspaces/` 和 `browser-workspaces/`，可用 `MINI_WORKER_WORKSPACE_ROOT` 覆盖。Python、Playwright 和 pytest 缓存位于 `cache/` 下。
+
 打开 [本地 Web UI](http://127.0.0.1:8000/) 并配置模型。本地启动器会启动一个桌面 Worker 和三个云端浏览器 Worker。操作 macOS 当前桌面时，需为启动进程的应用授予屏幕录制与辅助功能权限。Ctrl+C 停止服务和所有 Worker。
 
-输入框下方默认使用「自动选择」，优先使用空闲的桌面 Worker，也可在桌面忙碌或离线时使用空闲的云端浏览器 Worker。可手动指定环境，也可随时切回「自动选择」。桌面操作使用实际鼠标和键盘，每台桌面同时供一个对话使用。云端浏览器每轮使用独立的 Chromium 会话和工作目录。本地浏览器优先使用本机安装的 Chrome，也可用 `python -m playwright install chromium` 安装 Chromium，或通过 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定浏览器。审批卡和运行轨迹会显示操作目标。
+输入框下方默认使用「自动选择」，优先使用空闲的桌面 Worker，也可在桌面忙碌或离线时使用空闲的云端浏览器 Worker。可手动指定环境，也可随时切回「自动选择」。桌面操作使用实际鼠标和键盘，每台桌面同时供一个对话使用。云端浏览器每轮使用独立的 Chromium 会话和工作目录。本地浏览器优先使用本机安装的 Chrome，也可通过 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定浏览器。使用 Playwright 提供的 Chromium 时，将 `PLAYWRIGHT_BROWSERS_PATH` 设为家目录下的 `.mini-harness/cache/playwright`，再运行 `python -m playwright install chromium`。审批卡和运行轨迹会显示操作目标。
 
 ## 在无桌面的服务器上启动
 
-Docker Compose 会启动三个独立的浏览器 Worker。复制 `.env.example` 为 `.env`，填入 API 和 Worker 密钥及支持 OpenAI Chat Completions 工具调用与图片输入的模型配置。
+Docker Compose 会启动三个独立的浏览器 Worker。将 `.env.example` 复制到 `~/.mini-harness/compose.env`，填入 API 和 Worker 密钥及支持 OpenAI Chat Completions 工具调用与图片输入的模型配置。
 
 ```bash
-docker compose up --build
+docker compose --env-file "$HOME/.mini-harness/compose.env" up --build
 ```
 
-直接在无桌面的机器上运行时，可安装 `python -m pip install -e '.[cloud]'`，用 `python -m playwright install chromium` 安装浏览器或用 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定已有浏览器，然后运行 `mini-harness local --headless`。Linux 上 `mini-harness local` 默认使用浏览器 Worker。
+直接在无桌面的机器上运行时，按本地安装步骤将 `[desktop]` 换为 `[cloud]`，按上述方式安装或指定 Chromium，然后运行 `mini-harness local --headless`。Linux 上 `mini-harness local` 默认使用浏览器 Worker。
 
-API 默认只监听宿主机的 `127.0.0.1:8000`。可在 `.env` 中设置 `HARNESS_PORT` 更换宿主机端口，并为 CLI 设置对应的 `HARNESS_URL`。下面示例在另一个终端运行。先将 `.env` 中的 API 密钥设置为该终端的 `HARNESS_API_TOKEN`。
+API 默认只监听宿主机的 `127.0.0.1:8000`。可在 `compose.env` 中设置 `HARNESS_PORT` 更换宿主机端口，并为 CLI 设置对应的 `HARNESS_URL`。在已安装 Mini Harness 的终端中，将 `compose.env` 中的 API 密钥设置为 `HARNESS_API_TOKEN`，然后运行：
 
 ```bash
-python -m pip install -e .
 mini-harness workers
 mini-harness run '打开 https://example.com，截图并告诉我页面标题。' --wait
 mini-harness trace RUN_ID
@@ -49,7 +69,7 @@ CLI 自动选择优先使用桌面 Worker。服务尚未识别到启用了桌面
 
 Docker 中的 Worker 串行处理 Run，每次创建新的工作目录与 Chromium 浏览器上下文。下载路径和上传文件都相对于该目录。任务文件随 Run 关闭而清理，截图和工具轨迹保存在服务端。容器是云端的隔离边界。共享一个 Worker 容器的任务应属于同一信任域。部署时，将 Worker 与内网服务和宿主机敏感资源隔开。对不可信任务使用独立的 Worker 容器，并保留 Bash 审批。
 
-也可以单独运行 `mini-harness serve` 和 `python -m workers.cloud` 来开发与测试。先安装 `python -m pip install -e '.[cloud]'`，再运行 `python -m playwright install chromium`。为每个浏览器 Worker 设置不同的 `MINI_WORKER_ID`，即可增加并行容量。开发用 Worker 进程会以当前账号运行，其 Bash 拥有该账号的权限。
+也可以单独运行 `mini-harness serve` 和 `python -m workers.cloud` 来开发与测试。先按无桌面安装步骤安装 `[cloud]` 依赖和 Chromium。为每个浏览器 Worker 设置不同的 `MINI_WORKER_ID`，即可增加并行容量。开发用 Worker 进程会以当前账号运行，其 Bash 拥有该账号的权限。
 
 ## 接入飞书 IM
 
@@ -57,15 +77,32 @@ Docker 中的 Worker 串行处理 Run，每次创建新的工作目录与 Chromi
 
 在「设置 → 飞书 IM」点击「生成二维码」，用手机飞书扫一扫并确认创建。Mini Harness 会自动保存机器人凭证、启用连接，并仅将扫码账号加入允许名单。确认后，在手机飞书打开机器人并发送单聊消息。如企业要求审批，按飞书页面提示完成审批后再测试消息。已有机器人可以展开「手动配置已有机器人」。 [飞书官方扫码注册说明](https://github.com/larksuite/oapi-sdk-python/blob/v2_main/README.zh.md#一键创建应用)
 
+已有机器人要补开上传文件权限时，可在「设置 → 飞书 IM」点击「扫码补授权」，用有应用管理权限的飞书账号确认。也可点击同页的「在飞书开放平台开通上传权限」，为当前应用申请「上传文件 V2」（`im:resource:upload`）。如果权限待发布，需发布新版本并完成飞书要求的审核。
+
 手动配置步骤如下。
 
 1. 在飞书开放平台创建企业自建应用，添加机器人能力，开通「获取用户发给机器人的单聊消息」和「以应用的身份发消息」权限。通过该应用的身份获取允许使用机器人的用户 Open ID。 [机器人指南](https://open.feishu.cn/document/client-docs/bot-v3/how-to-use-bot-in-feishu) · [Open ID 说明](https://open.feishu.cn/document/home/user-identity-introduction/open-id)
 2. 在 Mini Harness 本地 Web UI 中打开「设置 → 飞书 IM」，填写 App ID、App Secret 和允许的用户 Open ID，启用并保存。等待页面显示已连接。使用 API Token 管理的服务也可调用 `PUT /v1/settings/feishu`。飞书会在保存长连接配置时检查客户端是否在线。 [长连接说明](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
 3. 在飞书应用的「事件与回调」中选择长连接，添加「接收消息」事件 `im.message.receive_v1` 和「卡片回传交互」回调 `card.action.trigger`。开通「发送、删除消息表情回复」权限 `im:message.reactions:write_only`，发布应用版本并确认白名单用户在应用可用范围内。已有机器人也可按这一步补充回调和表情权限。 [卡片交互配置](https://open.feishu.cn/document/feishu-cards/configuring-card-interactions) · [消息表情 API](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1#emoji-reply)
 
-同一个用户的消息会在独立会话里依次处理。收到任务后，机器人在原消息上添加「正在输入」表情，发完最终回复后移除。每个任务的工具进度集中在一张原地更新的卡片里，显示最近几条命令及执行状态。完整记录可在网页查看。最终回复单独发送。
+同一个用户的消息会在独立会话里依次处理。助手的阶段性说明单独发送，说明前后的命令分别在各自的进度卡片内更新。运行预览会以图片或文件发送，`harness register` 登记的交付物会作为可下载附件发送。最终回复单独发送。已有机器人需开通并发布「上传文件 V2」（`im:resource:upload`）或「读取和上传图片或其他文件」（`im:resource`）权限。
 
 飞书会话统一使用自动审批。识别到高风险操作时，机器人会发出审批卡片，可点「同意本次」或「拒绝」。扫码创建时会请求配置卡片回调。手动接入的机器人需要按上述步骤启用回调。按钮不可用时，可用卡片里的审批码发送 `/approve <审批码>` 或 `/deny <审批码>`。
+
+机器人单聊支持以下管理指令。管理指令由飞书渠道处理。
+
+| 指令 | 用途 |
+| --- | --- |
+| `/help` 或 `/commands` | 查看可用指令 |
+| `/new` | 开始新会话，旧会话仍可在网页中查看 |
+| `/model` | 查看当前会话使用的模型 |
+| `/model list` | 列出网页中已保存的模型 |
+| `/model <编号、供应商或模型名>` | 为当前飞书会话选择模型 |
+| `/model default` | 恢复使用网页设置里的默认模型 |
+| `/status` | 查看当前模型和任务状态 |
+| `/stop` | 取消当前任务，包括待审批或排队中的任务 |
+
+新会话使用默认模型。待处理任务结束后可以新建会话或切换模型。
 
 任务使用浏览器 Worker。在网页侧栏展开「飞书对话」可查看记录、审批、恢复或取消任务。继续对话时请在飞书里发送消息。禁用连接会停止从飞书接收和回复，已创建的任务仍可在网页中操作。重新启用同一个应用后，网关继续处理已接收的消息。
 
@@ -120,7 +157,7 @@ harness computer scroll down 500
 `SKILL.md` 的 YAML 头部包含 `name` 和 `description`，也可以用 `environments` 列出适用的 Worker 环境。
 每个新 Run 只把名称、描述和文件路径加入系统提示。正文按需用 Bash 读取，增、改、删也直接操作文件。
 
-本地启动时，Worker 共用 `HARNESS_DATA_DIR/skills`（默认 `.harness/skills/`），可用 `HARNESS_SKILLS_DIR` 覆盖。
+本地启动时，Worker 共用 `HARNESS_DATA_DIR/skills`（默认 `~/.mini-harness/data/skills/`），可用 `HARNESS_SKILLS_DIR` 覆盖。
 Docker Compose 的 Worker 共用 `/skills` 卷。独立 Worker 可通过 `MINI_WORKER_SKILLS_DIR` 指向自己的持久目录或共享挂载。
 服务升级时会一次性把旧目录中的启用版本和附属文件导入文件库，原目录保留为迁移备份。
 
@@ -156,12 +193,14 @@ mini-harness memory --session SESSION_ID forget MEMORY_ID
 
 用 `mini-harness serve` 在本机启动后，直接打开 [本地 Web UI](http://127.0.0.1:8000/)。
 更新代码后需重启服务和 Worker 才会加载新版本；请先处理正在运行、等待审批或暂停的任务，因为重启 Worker 会清理其运行工作区。
-首次运行时在「设置」中填写供应商名称、OpenAI 兼容的 Base URL、模型名及服务需要的 API Key。可以保存多组供应商配置，并随时启用其中一组；启用后，后续模型请求（包括进行中任务的下一次请求）使用该配置。
+首次运行时在「设置」中填写供应商名称、OpenAI 兼容的 Base URL、模型名及服务需要的 API Key。可以保存多组供应商配置，每组配置多个模型并选择默认模型。可从 OpenAI 兼容的 `/models` 接口获取模型列表，也可手动填写；连通性验证会向所选模型发送一次简短请求，可能产生用量。启用供应商或更改默认模型后，使用默认配置的后续模型请求（包括进行中任务的下一次请求）使用该配置。飞书 `/model list` 可按会话选择已配置的具体模型。
 设置保存在 `HARNESS_DATA_DIR/model.json`，下次启动会优先使用已保存的配置；未保存时使用环境变量。已有的单模型配置会自动保留为一组供应商配置。
 在「设置 → 任务能力」中可以分别启用或关闭文件预览（`view`）、文件交付（`register`）和界面操作（`computer_use`）。默认均启用，Bash 始终可用；全部关闭时，模型仅通过 Bash 执行任务。设置保存在 `HARNESS_DATA_DIR/capabilities.json`，每个任务开始时固定一份配置，暂停恢复时沿用；修改只影响之后开始的任务。关闭能力时，需同时更新独立运行的 Worker 到支持能力开关的版本。
 免 Token 连接只用于直接访问本机回环地址的浏览器页面，CLI 和外部 API 客户端仍使用 `HARNESS_API_TOKEN`。
 侧栏按「网页对话」和「飞书对话」分别显示最多 100 个近期会话及其运行状态，通过 CLI 创建的会话列在「网页对话」中。点击「新建对话」会创建网页会话。网页会话在当前轮结束后可继续发送消息。
 助手回复支持 Markdown。每轮可展开运行轨迹和截图，也可以审批、恢复或取消当前运行。Enter 发送，Shift+Enter 换行。
+模型请求通过 `x-harness-session-id` 请求头携带会话 ID，支持识别该请求头的网关可将同一会话的模型调用归组，包括任务、记忆提取和技能复盘。跨会话的后台记忆整理不属于单一会话，不携带该标识。
+
 Harness 以流式方式向模型请求回复。模型返回的思考过程和正文会随生成进度显示，工具调用收齐后再审批和执行。模型请求的读取超时为 15 分钟，在等待下一段数据时计时。
 当模型服务明确拒绝在 Chat Completions 中同时使用推理和工具，并提示可将 `reasoning_effort` 设为 `none` 时，Harness 会关闭该次请求的推理并重试一次，运行轨迹会提示这一兼容处理。
 后续消息会携带此前已完成、失败或取消运行的事件记录，模型回复按合并后的完整消息回传。历史截图以轨迹中的附件引用保留，不会重新作为图片发送给模型；每次运行使用新的工作区和浏览器上下文。长对话可能超过模型服务的上下文限制。
@@ -184,10 +223,6 @@ API 客户端可向 `POST /v1/uploads` 发送 `application/octet-stream` 原始�
 
 FastAPI 接口文档在 `/docs`。除健康检查和 Worker 握手外，请求使用 `Authorization: Bearer <HARNESS_API_TOKEN>`。核心入口是 `POST /v1/runs`、`GET /v1/runs/{id}` 和 `GET /v1/runs/{id}/events`。创建 Run 时可用 `worker_id` 指定节点，或用 `worker_target` 选择 `desktop`、`browser`、`auto`。`auto` 优先空闲桌面，其次空闲浏览器。API 调用方可在创建 Run 时传入 `"approval_mode": "auto"`，省略时沿用旧审批行为。未结束的网页 Run 可以用 `PATCH /v1/runs/{id}/approval-mode` 更改审批模式。`POST /v1/chat/completions` 提供非流式文本请求，长任务可通过返回的 Run ID 从核心接口继续查看。服务进程使用单个 Uvicorn 实例。
 
-```bash
-python -m pip install -e '.[cloud]'
-python -m playwright install chromium
-python -m unittest discover -s tests -v
-```
+按本地安装步骤安装 `[cloud,test]` 依赖并准备 Chromium。在已激活虚拟环境的终端运行 `python -m pytest`。
 
 端到端验收使用本地测试网站和确定性测试模型，通过真实 WebSocket 与 Chromium 登录、下载 CSV、用 Bash 转换、再上传结果。它不需要真实账号或模型 API 密钥。设置 `MINI_CLOUD_BROWSER_EXECUTABLE` 可使用已有 Chromium。

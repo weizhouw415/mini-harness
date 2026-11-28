@@ -1,8 +1,10 @@
 import asyncio
 import json
+import tempfile
 import unittest
 from base64 import b64decode
 from contextlib import asynccontextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -12,6 +14,51 @@ from harness.channels.feishu_transport import FeishuCardUnavailable, FeishuReply
 
 
 class FeishuTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_presentation_is_uploaded_and_replied_as_a_file(self):
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if request.url.path.endswith("/tenant_access_token/internal"):
+                return httpx.Response(200, json={"code": 0, "tenant_access_token": "t_test", "expire": 7200})
+            return httpx.Response(200, json={"code": 0, "data": {"file_key": "file_test"}})
+
+        client_class = httpx.AsyncClient
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            feishu_transport.httpx, "AsyncClient", side_effect=lambda **kwargs: client_class(
+                transport=httpx.MockTransport(respond), **kwargs
+            ),
+        ):
+            path = Path(directory) / "stored-content"
+            path.write_bytes(b"slide contents")
+            transport = FeishuTransport("cli_test", "test-secret")
+            key = await transport.upload_resource(path, "deck.pptx", "application/octet-stream")
+            await transport.reply_resource("om_source", "stable-file", key)
+
+        _, upload, reply = requests
+        self.assertEqual(upload.url.path, "/open-apis/im/v1/files")
+        self.assertIn(b'name="file_type"\r\n\r\nppt\r\n', upload.content)
+        self.assertIn(b'filename="deck.pptx"', upload.content)
+        self.assertIn(b"slide contents", upload.content)
+        self.assertEqual(reply.url.path, "/open-apis/im/v1/messages/om_source/reply")
+        self.assertEqual(json.loads(reply.content), {
+            "msg_type": "file", "uuid": "stable-file", "content": '{"file_key": "file_test"}',
+        })
+
+    async def test_permission_error_retains_reported_scopes(self):
+        def respond(request):
+            return httpx.Response(400, json={"code": 99991672, "error": {"permission_violations": [
+                {"type": "action_scope_required", "subject": "im:resource:upload"},
+                {"type": "action_scope_required", "subject": "im:resource"},
+                {"type": "action_scope_required", "subject": "invalid scope\n"},
+            ]}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="https://example.test") as http:
+            with self.assertRaises(FeishuTransportError) as error:
+                await FeishuTransport("cli_test", "secret")._post(http, "/upload", "上传飞书附件")
+        self.assertEqual(error.exception.code, 99991672)
+        self.assertEqual(error.exception.scopes, ("im:resource:upload", "im:resource"))
+
     async def test_event_is_acknowledged_after_the_inbox_accepts_it(self):
         try:
             from lark_channel.ws.pb.pbbp2_pb2 import Frame

@@ -26,7 +26,7 @@ def test_memory_toggle_controls_agent_injection_and_job_enqueue():
             agent._prepare_uploads = AsyncMock()
             agent._collect_skill_candidates = AsyncMock(return_value=None)
 
-            async def complete(run_id, messages, enabled):
+            async def complete(run_id, messages, enabled, *, llm=None):
                 seen.append(messages)
                 runs.event(run_id, "assistant", {"message": {"role": "assistant", "content": "完成"}, "calls": []})
 

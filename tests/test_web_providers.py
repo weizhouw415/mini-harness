@@ -112,6 +112,39 @@ class WebProvidersTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(json.loads(request.content)["model"], f"model-{provider['name']}")
                     self.assertEqual(request.headers["Authorization"], f"Bearer key-{provider['name']}")
 
+    async def test_discovery_and_chat_probe_use_form_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(data_dir=Path(directory), api_token="test-token", worker_secret="worker-secret")
+            app = create_app(settings, local_ui=True)
+            client_class = httpx.AsyncClient
+            requests = []
+
+            def upstream(request):
+                requests.append(request)
+                if request.url.path.endswith("/models"):
+                    return httpx.Response(200, json={"data": [{"id": "alpha"}, {"id": "beta"}, {"id": "alpha"}]})
+                return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+            async with client_class(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+                created = (await client.post("/ui/providers", headers=HEADERS, json={"name": "Test", "model": "alpha",
+                    "models": ["alpha", "beta"], "base_url": "https://provider.test/v1", "api_key": "secret"})).json()
+                provider = created["providers"][0]
+                self.assertEqual(provider["models"], ["alpha", "beta"])
+                payload = {"provider_id": provider["id"], "base_url": provider["base_url"], "model": "beta"}
+                with patch("harness.api.server.httpx.AsyncClient", side_effect=lambda **kwargs: client_class(
+                        **kwargs, transport=httpx.MockTransport(upstream))):
+                    result = await client.post("/ui/providers/models", headers=HEADERS, json=payload)
+                    self.assertEqual(result.json(), {"models": ["alpha", "beta"]})
+                    result = await client.post("/ui/providers/test", headers=HEADERS, json=payload)
+                    self.assertEqual(result.json(), {"ok": True})
+                    await client.post("/ui/providers/models", headers=HEADERS,
+                                      json={**payload, "base_url": "https://other.test/v1"})
+                self.assertEqual(requests[0].headers["authorization"], "Bearer secret")
+                self.assertEqual(json.loads(requests[1].content)["model"], "beta")
+                self.assertNotIn("authorization", requests[2].headers)
+                self.assertEqual((await client.post("/ui/providers/test", json=payload)).status_code, 403)
+                self.assertEqual(ModelConfig(settings).provider(provider["id"])["models"], ["alpha", "beta"])
+
     async def test_environment_defaults_and_empty_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(data_dir=Path(directory), api_token="test-token", worker_secret="worker-secret", model="env-model", llm_base_url="https://env.test/v1",

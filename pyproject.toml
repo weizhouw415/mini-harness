@@ -31,3 +31,4 @@ include = ["harness*", "workers*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+cache_dir = "~/.mini-harness/cache/pytest"

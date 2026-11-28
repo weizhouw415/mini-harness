@@ -4,13 +4,21 @@ import json
 import os
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+
+def runtime_home() -> Path:
+    return Path.home() / ".mini-harness"
+
+
+def data_directory() -> Path:
+    return Path(os.environ.get("HARNESS_DATA_DIR") or runtime_home() / "data").expanduser()
 
 
 @dataclass(frozen=True)
 class Settings:
-    data_dir: Path = Path(".harness")
+    data_dir: Path = field(default_factory=lambda: runtime_home() / "data")
     api_token: str = ""
     worker_secret: str | dict[str, str] = ""
     model: str = ""
@@ -38,7 +46,7 @@ class Settings:
         ):
             raise ValueError("HARNESS_WORKER_SECRETS must be a JSON object of worker IDs to secrets")
         return cls(
-            data_dir=Path(os.environ.get("HARNESS_DATA_DIR", ".harness")),
+            data_dir=data_directory(),
             api_token=os.environ.get("HARNESS_API_TOKEN", ""),
             worker_secret=worker_secret,
             model=os.environ.get("HARNESS_MODEL", ""),
@@ -76,6 +84,9 @@ class ModelConfig:
             if not self.providers:
                 self.unconfigured_values = stored
 
+        self.providers = [{**p, "models": p.get("models") or ([p["model"]] if p.get("model") else [])}
+                          for p in self.providers]
+
     @property
     def values(self):
         provider = next((p for p in self.providers if p["id"] == self.active_provider_id), None)
@@ -98,19 +109,19 @@ class ModelConfig:
     def provider(self, provider_id):
         return next((p for p in self.providers if p["id"] == provider_id), None)
 
-    def create(self, name, model, base_url, api_key):
+    def create(self, name, model, base_url, api_key, models=None):
         provider = {"id": uuid.uuid4().hex, "name": name, "model": model,
-                    "base_url": base_url, "api_key": api_key or ""}
+                    "base_url": base_url, "api_key": api_key or "", "models": models or [model]}
         self._write([*self.providers, provider], self.active_provider_id or provider["id"])
 
-    def update(self, provider_id, name, model, base_url, api_key):
+    def update(self, provider_id, name, model, base_url, api_key, models=None):
         previous = self.provider(provider_id)
         if previous is None:
             raise KeyError(provider_id)
         if api_key is None:
             api_key = previous["api_key"] if base_url == previous["base_url"] else ""
         provider = {"id": provider_id, "name": name, "model": model,
-                    "base_url": base_url, "api_key": api_key}
+                    "base_url": base_url, "api_key": api_key, "models": models or [model]}
         self._write([provider if p["id"] == provider_id else p for p in self.providers],
                     self.active_provider_id)
 

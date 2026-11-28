@@ -6,6 +6,7 @@ import logging
 import re
 from base64 import b64encode
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
@@ -26,9 +27,10 @@ OPEN_ID = re.compile(r"ou_[a-zA-Z0-9_-]{1,128}")
 class FeishuTransportError(RuntimeError):
     """An error with a display-safe message for the settings UI."""
 
-    def __init__(self, message: str, *, code: int | None = None):
+    def __init__(self, message: str, *, code: int | None = None, scopes: tuple[str, ...] = ()):
         super().__init__(message)
         self.code = code
+        self.scopes = scopes
 
 
 class FeishuReplyUnavailable(FeishuTransportError):
@@ -85,7 +87,12 @@ class FeishuTransport:
         code = payload.get("code")
         if not response.is_success or type(code) is not int or code != 0:
             code = code if type(code) is int and code != 0 else response.status_code
-            raise FeishuTransportError(f"{operation}失败（飞书错误码 {code}）。", code=code)
+            violations = _object(payload.get("error")).get("permission_violations")
+            scopes = tuple(item["subject"] for item in violations
+                           if isinstance(item, dict) and item.get("type") == "action_scope_required"
+                           and isinstance(item.get("subject"), str)
+                           and re.fullmatch(r"[a-zA-Z0-9_:.-]{1,100}", item["subject"])) if isinstance(violations, list) else ()
+            raise FeishuTransportError(f"{operation}失败（飞书错误码 {code}）。", code=code, scopes=scopes)
         return payload
 
     async def run(self, receive: Callable[[str, str, str], Awaitable[None]],
@@ -198,10 +205,8 @@ class FeishuTransport:
         del fragments[frame_id]
         return b"".join(part for part in parts if part is not None)
 
-    async def _message_request(self, message_id: str, operation: str, *, suffix: str = "", **kwargs) -> dict:
-        if not MESSAGE_ID.fullmatch(message_id):
-            raise FeishuTransportError("无效的飞书消息 ID。")
-        async with httpx.AsyncClient(base_url=FEISHU_URL, timeout=10) as http:
+    async def _authenticated_request(self, path: str, operation: str, *, timeout=10, **kwargs) -> dict:
+        async with httpx.AsyncClient(base_url=FEISHU_URL, timeout=timeout) as http:
             async with self._token_lock:
                 if monotonic() >= self._token_expiry:
                     result = await self._post(http, "/open-apis/auth/v3/tenant_access_token/internal",
@@ -213,20 +218,31 @@ class FeishuTransport:
                     self._tenant_token = token
                     self._token_expiry = monotonic() + max(0, expire - 60)
                 token = self._tenant_token
-            path = f"/open-apis/im/v1/messages/{message_id}"
-            if suffix:
-                path += f"/{suffix}"
             return await self._post(http, path, operation,
                                     headers={"Authorization": f"Bearer {token}"}, **kwargs)
 
-    async def reply(self, message_id: str, text: str, uuid: str, *, card: dict | None = None) -> str | None:
-        payload = {"msg_type": "interactive" if card is not None else "text", "uuid": uuid,
-                   "content": json.dumps(card if card is not None else {"text": text}, ensure_ascii=False)}
+    async def _message_request(self, message_id: str, operation: str, *, suffix: str = "", **kwargs) -> dict:
+        if not MESSAGE_ID.fullmatch(message_id):
+            raise FeishuTransportError("无效的飞书消息 ID。")
+        path = f"/open-apis/im/v1/messages/{message_id}"
+        if suffix:
+            path += f"/{suffix}"
+        return await self._authenticated_request(path, operation, **kwargs)
+
+    async def _send_reply(self, message_id: str, uuid: str, kind: str, content: dict) -> dict:
+        payload = {"msg_type": kind, "uuid": uuid, "content": json.dumps(content, ensure_ascii=False)}
         try:
-            result = await self._message_request(message_id, "回复飞书消息", suffix="reply", json=payload)
+            return await self._message_request(message_id, "回复飞书消息", suffix="reply", json=payload)
         except FeishuTransportError as error:
             if error.code in {230011, 230054, 230111}:
                 raise FeishuReplyUnavailable(str(error), code=error.code) from None
+            raise
+
+    async def reply(self, message_id: str, text: str, uuid: str, *, card: dict | None = None) -> str | None:
+        try:
+            result = await self._send_reply(message_id, uuid, "interactive" if card is not None else "text",
+                                            card if card is not None else {"text": text})
+        except FeishuTransportError as error:
             if card is None or error.code != 230099 or not text:
                 raise
             return await self.reply(message_id, text, uuid + "-text")
@@ -234,6 +250,29 @@ class FeishuTransport:
         if isinstance(sent_id, str) and MESSAGE_ID.fullmatch(sent_id):
             return sent_id
         return None
+
+    async def upload_resource(self, path: Path, name: str, mime_type: str, *, image: bool = False) -> str:
+        if image:
+            endpoint, field, data = "images", "image", {"image_type": "message"}
+        else:
+            suffix = Path(name).suffix.lower().lstrip(".")
+            file_type = {"pptx": "ppt", "docx": "doc", "xlsx": "xls"}.get(suffix, suffix)
+            if file_type not in {"ppt", "doc", "xls", "pdf", "mp4", "opus"}:
+                file_type = "stream"
+            endpoint, field, data = "files", "file", {"file_name": name, "file_type": file_type}
+        with path.open("rb") as stream:
+            result = await self._authenticated_request(
+                f"/open-apis/im/v1/{endpoint}", "上传飞书附件", timeout=30,
+                data=data, files={field: (name, stream, mime_type)},
+            )
+        key = _object(result.get("data")).get(f"{field}_key")
+        if not isinstance(key, str) or not key:
+            raise FeishuTransportError("飞书未返回附件标识。")
+        return key
+
+    async def reply_resource(self, message_id: str, uuid: str, key: str, *, image: bool = False):
+        kind = "image" if image else "file"
+        await self._send_reply(message_id, uuid, kind, {f"{kind}_key": key})
 
     async def update_card(self, message_id: str, card: dict) -> None:
         try:

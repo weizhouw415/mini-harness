@@ -6,6 +6,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from harness.config import runtime_home
 from harness.core.approval_shell import is_safe_bash
 from workers.common.artifacts import add_artifact_content, artifact_requests, stage_upload
 from workers.common.browser import BROWSER_ACTIONS, BrowserController, BrowserSession
@@ -25,7 +26,7 @@ class Run:
 class WorkerBackend:
     def __init__(self, workspace_root: Path | None = None, executable_path: str | None = None):
         self.workspace_root = Path(
-            workspace_root or os.getenv("MINI_WORKER_WORKSPACE_ROOT") or "/tmp/mini-harness-worker"
+            workspace_root or os.getenv("MINI_WORKER_WORKSPACE_ROOT") or runtime_home() / "browser-workspaces"
         ).expanduser().resolve()
         self._runs: dict[str, Run] = {}
         self._browser = BrowserController(

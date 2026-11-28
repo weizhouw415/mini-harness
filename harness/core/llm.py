@@ -251,22 +251,29 @@ async def _json_reply(response: httpx.Response, on_delta: DeltaHandler | None) -
 
 
 class OpenAICompatible:
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, *, provider_id: str | None = None, session_id: str | None = None, model_id: str | None = None):
         self.config = config
+        self.provider_id = provider_id
+        self.session_id = session_id
+        self.model_id = model_id
 
     async def complete(self, messages: list[dict], tools: list[dict]) -> dict:
         return await self.stream_complete(messages, tools)
 
     async def stream_complete(self, messages: list[dict], tools: list[dict], *,
                               on_delta: DeltaHandler | None = None) -> dict:
-        config = self.config.values
+        pinned = self.config.provider(self.provider_id) if self.provider_id is not None else None
+        config = pinned if pinned is not None else self.config.values
         if not config["model"]:
             raise ModelError("Set HARNESS_MODEL to configure the model.")
-        payload = {"model": config["model"], "messages": messages, "stream": True,
+        model = self.model_id if pinned is not None and self.model_id in pinned.get("models", []) else config["model"]
+        payload = {"model": model, "messages": messages, "stream": True,
                    "stream_options": {"include_usage": True}}
         if tools:
             payload["tools"] = tools
         headers = {"Accept": "text/event-stream, application/json"}
+        if self.session_id:
+            headers["x-harness-session-id"] = self.session_id
         if config["api_key"]:
             headers["Authorization"] = "Bearer " + config["api_key"]
         url = config["base_url"].rstrip("/") + "/chat/completions"
@@ -307,3 +314,10 @@ class OpenAICompatible:
             raise TransientModelError(f"Model request failed ({type(error).__name__}).") from error
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise ModelError("Model response did not contain a valid assistant message.") from error
+
+
+def llm_for_provider(llm: LLM, provider_id: str | None, *, session_id: str | None = None, model_id: str | None = None) -> LLM:
+    if isinstance(llm, OpenAICompatible) and (provider_id or session_id):
+        return OpenAICompatible(llm.config, provider_id=provider_id or llm.provider_id,
+                                session_id=session_id or llm.session_id, model_id=model_id or llm.model_id)
+    return llm

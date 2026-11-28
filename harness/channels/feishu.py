@@ -5,8 +5,10 @@ import json
 import logging
 import re
 import tempfile
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
+from sqlite3 import Connection
 from time import time
 from typing import Annotated
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -15,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool, String
 
 from harness.channels.feishu_progress import progress_card
 from harness.channels.feishu_transport import FeishuCardUnavailable, FeishuReplyUnavailable, FeishuTransportError
+from harness.config import ModelConfig
 from harness.storage.sqlite import Conflict, NotFound, RunStore
 
 
@@ -25,6 +28,22 @@ MAX_TASK_LENGTH = 16_000
 REPLY_CHARS = 5_000
 PROGRESS_INTERVAL = 3
 APPROVAL_COMMAND = re.compile(r"/(approve|deny)\s+([a-f0-9]{12})", re.IGNORECASE)
+SLASH_COMMAND = re.compile(r"/([a-z][a-z0-9_-]*)(?:\s+(.*))?", re.IGNORECASE | re.DOTALL)
+COMMAND_HELP = (
+    "/new — 开启新会话，之前的对话仍可在网页查看\n"
+    "/model — 查看当前模型\n"
+    "/model list — 列出已配置模型\n"
+    "/model <编号或名称> — 切换当前会话的模型\n"
+    "/model default — 恢复默认模型\n"
+    "/status — 查看任务状态和当前模型\n"
+    "/stop — 取消当前任务\n"
+    "/help — 查看指令列表\n"
+    "/approve <审批码> 或 /deny <审批码> — 处理一次待审批操作"
+)
+TASK_STATES = {
+    "queued": "等待执行", "running": "执行中", "awaiting_approval": "等待审批", "paused": "已暂停",
+    "completed": "已完成", "failed": "任务失败", "cancelled": "已取消",
+}
 
 
 def markdown_card(text: str, buttons: list[dict] | None = None) -> dict:
@@ -119,9 +138,24 @@ class FeishuInbox:
                 );
                 CREATE INDEX IF NOT EXISTS feishu_inbox_sender ON feishu_inbox(app_id, sender);
                 CREATE INDEX IF NOT EXISTS feishu_inbox_pending ON feishu_inbox(app_id, sender) WHERE finished = 0;
+                CREATE TABLE IF NOT EXISTS feishu_active_sessions (
+                    app_id TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    session_id TEXT NOT NULL REFERENCES sessions(id),
+                    PRIMARY KEY (app_id, sender)
+                );
+                CREATE TABLE IF NOT EXISTS feishu_resources (
+                    id TEXT PRIMARY KEY REFERENCES run_files(id),
+                    resource_key TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    delivered INTEGER NOT NULL DEFAULT 0
+                );
             """)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(feishu_inbox)")}
             for name, definition in (("reaction_id", "TEXT"), ("progress_message_id", "TEXT"),
+                                     ("command_reply", "TEXT"), ("cancel_run_id", "TEXT"),
+                                     ("timeline_seq", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("progress_start", "INTEGER NOT NULL DEFAULT 0"),
                                      ("progress_seq", "INTEGER NOT NULL DEFAULT 0"),
                                      ("progress_at", "REAL NOT NULL DEFAULT 0")):
                 if name not in columns:
@@ -134,12 +168,41 @@ class FeishuInbox:
                 ON CONFLICT(app_id, message_id) DO NOTHING
             """, (uuid4().hex, app_id, message_id, sender, task))
 
+    def enqueue_command(self, app_id: str, message_id: str, sender: str,
+                        respond: Callable[[Connection], str], *, stop: bool = False):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM feishu_inbox WHERE app_id = ? AND message_id = ?",
+                          (app_id, message_id)).fetchone():
+                return
+            target = self.unfinished_task(db, app_id, sender) if stop else None
+            cancel_run_id = target["run_id"] if target and target["started"] else None
+            if target and not target["started"]:
+                db.execute("UPDATE feishu_inbox SET finished = 1, task = '' WHERE run_id = ?", (target["run_id"],))
+            reply = ("已取消等待执行的任务。" if target else "当前没有可取消的任务。") if stop else respond(db)
+            db.execute("""
+                INSERT INTO feishu_inbox(run_id, app_id, message_id, sender, task, reaction_id, command_reply,
+                                        cancel_run_id)
+                VALUES (?, ?, ?, ?, '', '', ?, ?)
+            """, (uuid4().hex, app_id, message_id, sender, reply, cancel_run_id))
+
+    def cancel_acknowledged(self, run_id: str, reply: str):
+        with self.store.connect() as db:
+            db.execute("UPDATE feishu_inbox SET cancel_run_id = NULL, command_reply = ? WHERE run_id = ?",
+                       (reply, run_id))
+
+    def is_pending(self, run_id: str) -> bool:
+        with self.store.connect() as db:
+            return db.execute("SELECT 1 FROM feishu_inbox WHERE run_id = ? AND finished = 0",
+                              (run_id,)).fetchone() is not None
+
     def pending(self, app_id: str) -> list[dict]:
         with self.store.connect() as db:
             return [dict(row) for row in db.execute("""
                 SELECT * FROM feishu_inbox WHERE rowid IN (
-                    SELECT min(rowid) FROM feishu_inbox WHERE app_id = ? AND finished = 0 GROUP BY sender
-                )
+                    SELECT min(rowid) FROM feishu_inbox WHERE app_id = ? AND finished = 0
+                    GROUP BY sender, command_reply IS NOT NULL
+                ) ORDER BY rowid
             """, (app_id,))]
 
     def reaction_updates(self, app_id: str, allowed: frozenset[str]) -> list[dict]:
@@ -157,7 +220,7 @@ class FeishuInbox:
         with self.store.connect() as db:
             db.execute("UPDATE feishu_inbox SET reaction_id = ? WHERE run_id = ?", (reaction_id, run_id))
 
-    def progress_events(self, run_id: str, after: int) -> list[dict]:
+    def progress_events(self, run_id: str, start: int, after: int) -> list[dict]:
         with self.store.connect() as db:
             rows = db.execute("""
                 SELECT seq, type,
@@ -166,23 +229,54 @@ class FeishuInbox:
                             'call_id', json_extract(data, '$.call_id'),
                             'result', json_object('error', json_extract(data, '$.result.error'),
                                                   'exit_code', json_extract(data, '$.result.exit_code'),
-                                                  'outcome_unknown', json_extract(data, '$.result.outcome_unknown')))
+                                                  'outcome_unknown', json_extract(data, '$.result.outcome_unknown'),
+                                                  'content', json_extract(data, '$.result.content')))
                         WHEN 'status' THEN json_object('status', json_extract(data, '$.status'))
+                        WHEN 'assistant' THEN json_object('content', json_extract(data, '$.message.content'))
                         ELSE data
                     END AS data
                 FROM events
-                WHERE run_id = ?1 AND type IN ('tool_call', 'tool_result', 'status')
-                    AND EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND seq > ?2
-                                AND type IN ('tool_call', 'tool_result', 'status'))
+                WHERE run_id = ?1 AND seq > ?2 AND
+                      (type IN ('tool_call', 'tool_result', 'status') OR
+                       (type = 'assistant' AND json_array_length(data, '$.calls') > 0
+                        AND length(trim(json_extract(data, '$.message.content'))) > 0))
+                    AND EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND seq > ?3
+                                AND type IN ('tool_call', 'tool_result', 'status', 'assistant'))
                 ORDER BY seq
-            """, (run_id, after)).fetchall()
+            """, (run_id, start, after)).fetchall()
         return [{**row, "data": json.loads(row["data"])} for row in rows]
 
-    def progress_saved(self, run_id: str, seq: int, message_id: str):
+    def progress_saved(self, item: dict, seq: int, message_id: str):
+        timestamp = time()
         with self.store.connect() as db:
             db.execute("""
                 UPDATE feishu_inbox SET progress_seq = ?, progress_at = ?, progress_message_id = ? WHERE run_id = ?
-            """, (seq, time(), message_id, run_id))
+            """, (seq, timestamp, message_id, item["run_id"]))
+        item.update(progress_seq=seq, progress_at=timestamp, progress_message_id=message_id)
+
+    def timeline_saved(self, item: dict, seq: int, *, split: bool = False):
+        with self.store.connect() as db:
+            if split:
+                db.execute("""
+                    UPDATE feishu_inbox SET progress_start = ?, progress_seq = ?, progress_at = 0,
+                        progress_message_id = NULL, timeline_seq = ? WHERE run_id = ?
+                """, (seq, seq, seq, item["run_id"]))
+                item.update(progress_start=seq, progress_seq=seq, progress_at=0, progress_message_id=None)
+            else:
+                db.execute("UPDATE feishu_inbox SET timeline_seq = ? WHERE run_id = ?", (seq, item["run_id"]))
+        item["timeline_seq"] = seq
+
+    def resource_state(self, file_id: str):
+        with self.store.connect() as db:
+            return db.execute("SELECT * FROM feishu_resources WHERE id = ?", (file_id,)).fetchone()
+
+    def resource_saved(self, file_id: str, key: str | None, attempts: int, *, delivered: bool = False):
+        with self.store.connect() as db:
+            db.execute("""
+                INSERT INTO feishu_resources(id, resource_key, attempts, delivered) VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET resource_key = excluded.resource_key,
+                    attempts = excluded.attempts, delivered = excluded.delivered
+            """, (file_id, key, attempts, delivered))
 
     def owns_run(self, app_id: str, sender: str, run_id: str) -> bool:
         with self.store.connect() as db:
@@ -196,13 +290,46 @@ class FeishuInbox:
                 WHERE app_id = ? AND sender = ? AND runs.status = 'awaiting_approval' AND finished = 0
             """, (app_id, sender)).fetchone()
 
-    def session_for(self, app_id: str, sender: str) -> str | None:
-        with self.store.connect() as db:
-            row = db.execute("""
-                SELECT runs.session_id FROM feishu_inbox JOIN runs ON runs.id = feishu_inbox.run_id
-                WHERE app_id = ? AND sender = ? ORDER BY feishu_inbox.rowid DESC LIMIT 1
-            """, (app_id, sender)).fetchone()
+    def session_for(self, app_id: str, sender: str, *, db: Connection | None = None) -> str | None:
+        if db is None:
+            with self.store.connect() as connection:
+                return self.session_for(app_id, sender, db=connection)
+        active = db.execute("""
+            SELECT session_id FROM feishu_active_sessions WHERE app_id = ? AND sender = ?
+        """, (app_id, sender)).fetchone()
+        if active:
+            return active["session_id"]
+        row = db.execute("""
+            SELECT runs.session_id FROM feishu_inbox JOIN runs ON runs.id = feishu_inbox.run_id
+            WHERE app_id = ? AND sender = ? ORDER BY feishu_inbox.rowid DESC LIMIT 1
+        """, (app_id, sender)).fetchone()
         return row["session_id"] if row else None
+
+    def use_session(self, db: Connection, app_id: str, sender: str, session_id: str):
+        db.execute("""
+            INSERT INTO feishu_active_sessions(app_id, sender, session_id) VALUES (?, ?, ?)
+            ON CONFLICT(app_id, sender) DO UPDATE SET session_id = excluded.session_id
+        """, (app_id, sender, session_id))
+
+    def unfinished_task(self, db: Connection, app_id: str, sender: str):
+        return db.execute("""
+            SELECT i.run_id, r.id IS NOT NULL AS started, COALESCE(r.status, 'queued') AS status
+            FROM feishu_inbox i LEFT JOIN runs r ON r.id = i.run_id
+            WHERE i.app_id = ? AND i.sender = ? AND i.finished = 0 AND i.command_reply IS NULL
+                AND (r.status IS NULL OR r.status IN ('queued', 'running', 'awaiting_approval', 'paused'))
+            ORDER BY i.rowid LIMIT 1
+        """, (app_id, sender)).fetchone()
+
+    def unfinished_status(self, db: Connection, app_id: str, sender: str) -> str | None:
+        row = self.unfinished_task(db, app_id, sender)
+        return row["status"] if row else None
+
+    @staticmethod
+    def last_run_status(db: Connection, session_id: str | None) -> str | None:
+        row = db.execute("""
+            SELECT status FROM runs WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1
+        """, (session_id,)).fetchone()
+        return row["status"] if row else None
 
     def delivered(self, run_id: str, key: str, parts: int, *, finished: bool):
         with self.store.connect() as db:
@@ -214,11 +341,13 @@ class FeishuInbox:
 
 
 class FeishuService:
-    def __init__(self, store: RunStore, start_run, transport_factory, decide):
+    def __init__(self, store: RunStore, start_run, transport_factory, decide, *, model_config: ModelConfig, cancel_task):
         self.store = store
         self.start_run = start_run
         self.transport_factory = transport_factory
         self.decide = decide
+        self.cancel_task = cancel_task
+        self.model_config = model_config
         self.inbox = FeishuInbox(store)
         self.path = store.directory / "feishu.json"
         try:
@@ -270,6 +399,13 @@ class FeishuService:
             self.config = FeishuSettings.model_validate(data)
             self.start()
 
+    async def refresh_connection(self, *, expected: FeishuSettings):
+        async with self._lock:
+            if self.config is not expected:
+                raise Conflict("飞书配置已更改，请重新生成二维码。")
+            await self.stop()
+            self.start()
+
     def start(self):
         if self.config.enabled and self._task is None:
             self._task = asyncio.create_task(self._run(self.config), name="feishu")
@@ -282,6 +418,85 @@ class FeishuService:
         self._connected = False
         self._connection_error = None
         self._delivery_error = None
+
+    @staticmethod
+    def _model_label(provider: dict) -> str:
+        name = " ".join(provider.get("name", "").split())[:120]
+        model = " ".join(provider.get("model", "").split())[:180]
+        if not model:
+            return "尚未配置（请在网页设置模型）"
+        return f"{name} / {model}" if name and name != model else model
+
+    def _current_model(self, provider_id: str | None, model_id: str | None = None) -> str:
+        provider = self.model_config.provider(provider_id)
+        if provider:
+            chosen = {**provider, "model": model_id} if model_id in provider.get("models", []) else provider
+            return f"{self._model_label(chosen)}（本会话）"
+        return f"{self._model_label(self.model_config.values)}（默认）"
+
+    def _slash_reply(self, db: Connection, app_id: str, sender: str, name: str, argument: str) -> str:
+        if name in {"approve", "deny"}:
+            return f"用法：/{name} <审批卡片中的审批码>"
+        if name in {"help", "commands"}:
+            return COMMAND_HELP if not argument else f"用法：/{name}"
+        if name == "stop":
+            return "用法：/stop"
+        if name not in {"new", "model", "status"}:
+            return "未知指令。发送 /help 查看可用指令。"
+        if name in {"new", "status"} and argument:
+            return f"用法：/{name}"
+
+        session_id = self.inbox.session_for(app_id, sender, db=db)
+        provider_id = self.store.session_provider(session_id, db=db) if session_id else None
+        model_id = self.store.session_model(session_id, db=db) if session_id else None
+        if name == "status":
+            state = (self.inbox.unfinished_status(db, app_id, sender)
+                     or self.inbox.last_run_status(db, session_id))
+            status = TASK_STATES.get(state, "暂无任务")
+            return f"任务状态：{status}\n当前模型：{self._current_model(provider_id, model_id)}"
+        if name == "new":
+            if self.inbox.unfinished_status(db, app_id, sender):
+                return "还有任务未结束。处理完后再发送 /new。"
+            session_id = self.store.create_session("feishu", db=db)
+            self.inbox.use_session(db, app_id, sender, session_id)
+            return "已开启新会话。之前的对话可在网页查看。"
+        if not argument:
+            return (f"当前模型：{self._current_model(provider_id, model_id)}\n"
+                    "发送 /model list 查看可用模型，或 /model default 恢复默认模型。")
+
+        choices = [{**provider, "model": model} for provider in self.model_config.providers
+                   for model in provider.get("models", [])]
+        selector = argument.casefold()
+        if selector == "list":
+            if not choices:
+                return "尚未配置可用模型，请先在网页添加模型。"
+            lines = [f"{index}. {self._model_label(provider)}"
+                     for index, provider in enumerate(choices, start=1)]
+            return "\n".join([f"当前模型：{self._current_model(provider_id, model_id)}", *lines,
+                              "发送 /model <编号> 切换当前会话的模型。"])
+        if self.inbox.unfinished_status(db, app_id, sender):
+            return "还有任务未结束。处理完后再切换模型。"
+        if selector == "default":
+            if session_id:
+                self.store.set_session_provider(session_id, None, db=db)
+            return f"当前会话已恢复使用默认模型：{self._model_label(self.model_config.values)}"
+
+        selected = next((provider for index, provider in enumerate(choices, start=1) if selector == str(index)), None)
+        if selected is None:
+            matches = [provider for provider in choices if selector in {
+                provider["id"].casefold(), provider["name"].casefold(), provider["model"].casefold(),
+                f"{provider['name']}/{provider['model']}".casefold(),
+            }]
+            if not matches:
+                return "找不到已配置的模型。发送 /model list 查看选项。"
+            if len(matches) > 1:
+                return "有多个模型匹配。请发送 /model list，然后按编号切换。"
+            selected = matches[0]
+        if session_id is None:
+            session_id = self.store.create_session("feishu", db=db)
+            self.inbox.use_session(db, app_id, sender, session_id)
+        self.store.set_session_provider(session_id, selected["id"], model_id=selected["model"], db=db)
+        return f"当前会话模型已切换为：{self._model_label(selected)}"
 
     async def _run(self, config: FeishuSettings):
         allowed = frozenset(config.allowed_open_ids)
@@ -326,6 +541,12 @@ class FeishuService:
                     outcome = on_action(sender, value) if value else {
                         "toast": {"content": "此审批已处理或已失效。"}}
                     acknowledge(message_id, outcome)
+                    return
+                if command := SLASH_COMMAND.fullmatch(task):
+                    name, argument = command[1].lower(), (command[2] or "").strip()
+                    self.inbox.enqueue_command(config.app_id, message_id, sender,
+                                               lambda db: self._slash_reply(db, config.app_id, sender, name, argument),
+                                               stop=name == "stop" and not argument)
                     return
                 self.inbox.enqueue(config.app_id, message_id, sender, task[:MAX_TASK_LENGTH + 1])
                 reaction_wake.set()
@@ -395,22 +616,49 @@ class FeishuService:
                 pass
 
     async def _deliver(self, app_id: str, allowed: frozenset[str], transport):
-        while True:
-            if self._connected:
-                pending = [item for item in self.inbox.pending(app_id) if item["sender"] in allowed]
-                results = await asyncio.gather(*(self._process(item, transport) for item in pending),
-                                               return_exceptions=True)
-                error = next((result for result in results if isinstance(result, Exception)), None)
+        inflight: dict[str, asyncio.Task] = {}
+        try:
+            while True:
+                error = None
+                for run_id, task in list(inflight.items()):
+                    if task.done():
+                        del inflight[run_id]
+                        if not task.cancelled():
+                            error = task.exception() or error
+                self._delivery_error = (str(error) if isinstance(error, FeishuTransportError)
+                                        else "飞书任务处理失败，正在重试。" if error else None)
                 if error:
                     logger.warning("Feishu message processing failed (%s)", type(error).__name__)
-                    self._delivery_error = (str(error) if isinstance(error, FeishuTransportError)
-                                            else "飞书任务处理失败，正在重试。")
-                else:
-                    self._delivery_error = None
-            await asyncio.sleep(5 if self._delivery_error else 1)
+                    await asyncio.sleep(4)
+                if self._connected:
+                    for item in self.inbox.pending(app_id):
+                        run_id = item["run_id"]
+                        if item["sender"] in allowed and run_id not in inflight:
+                            inflight[run_id] = asyncio.create_task(self._process(item, transport))
+                # A file upload can be slow. Keep the command lane (including /stop) responsive.
+                await asyncio.sleep(1)
+        finally:
+            for task in inflight.values():
+                task.cancel()
+            await asyncio.gather(*inflight.values(), return_exceptions=True)
 
     async def _process(self, item: dict, transport):
         run_id = item["run_id"]
+        if item["command_reply"] is not None:
+            reply = item["command_reply"]
+            if target := item["cancel_run_id"]:
+                try:
+                    await self.cancel_task(target)
+                    reply = "已取消当前任务。"
+                except (Conflict, NotFound):
+                    try:
+                        cancelled = self.store.get(target)["status"] == "cancelled"
+                    except NotFound:
+                        cancelled = False
+                    reply = "已取消当前任务。" if cancelled else "任务已经结束。"
+                self.inbox.cancel_acknowledged(run_id, reply)
+            await self._reply(item, transport, "command", reply, finished=True)
+            return
         if len(item["task"]) > MAX_TASK_LENGTH:
             if item["reaction_id"] is None:
                 return
@@ -419,6 +667,8 @@ class FeishuService:
         try:
             run = self.store.get(run_id)
         except NotFound:
+            if not self.inbox.is_pending(run_id):
+                return
             try:
                 # The inbox assigns the Run ID before submission so a restart can recover
                 # an accepted Run without starting another for the same Feishu message.
@@ -432,7 +682,7 @@ class FeishuService:
         status = run["status"]
         terminal = status in {"completed", "failed", "cancelled"}
         if terminal or status in {"running", "awaiting_approval", "paused"}:
-            await self._progress(item, transport, status, flush=terminal)
+            await self._timeline(item, transport, status, flush=terminal)
         if status == "awaiting_approval":
             await self._reply(item, transport, f"approval-once:{run['approval']['call_id']}",
                               "任务正在等待审批。", cards=approval_cards(run))
@@ -446,16 +696,93 @@ class FeishuService:
                     "cancelled": "任务已取消。"}[status]
             await self._reply(item, transport, status, text, finished=True, markdown=status == "completed")
 
-    async def _progress(self, item: dict, transport, status: str, *, flush: bool):
+    async def _timeline(self, item: dict, transport, status: str, *, flush: bool):
+        events = self.inbox.progress_events(item["run_id"], item["progress_start"],
+                                            min(item["progress_seq"], item["timeline_seq"]))
+        segment = []
+        segment_status = "running"
+        for event in events:
+            seq, kind, data = event["seq"], event["type"], event["data"]
+            if kind == "assistant":
+                if seq > item["timeline_seq"]:
+                    await self._progress(item, transport, [*segment, event], "segment_complete", flush=True)
+                    await self._reply(item, transport, f"update:{seq}", data["content"].strip(), markdown=True)
+                    self.inbox.timeline_saved(item, seq, split=True)
+                segment = []
+                continue
+            segment.append(event)
+            if kind == "status":
+                segment_status = data["status"]
+            if kind == "tool_result" and seq > item["timeline_seq"]:
+                files = [block["artifact_id"] for block in data["result"].get("content") or []
+                         if block.get("type") in {"image", "artifact"} and block.get("artifact_id")]
+                if files:
+                    await self._progress(item, transport, segment, segment_status, flush=True)
+                    for file_id in files:
+                        await self._resource(item, transport, file_id)
+                    self.inbox.timeline_saved(item, seq)
+        await self._progress(item, transport, segment, segment_status if events else status, flush=flush)
+        if events and events[-1]["seq"] > item["timeline_seq"]:
+            self.inbox.timeline_saved(item, events[-1]["seq"])
+
+    async def _resource(self, item: dict, transport, file_id: str):
+        state = self.inbox.resource_state(file_id)
+        if state and state["delivered"]:
+            return
+        run_id = item["run_id"]
+        try:
+            file, path = self.store.run_file(run_id, file_id)
+        except NotFound:
+            # Only attachments the run actually registered can be sent.
+            return
+        if file["source"] not in {"preview", "output"}:
+            return
+        attempts = state["attempts"] if state else 0
+        key = state["resource_key"] if state else None
+        image = (file["source"] == "preview" and 0 < file["size"] <= 10_000_000
+                 and file["mime_type"] in {"image/png", "image/jpeg", "image/webp", "image/gif"})
+        failure = "飞书无法上传空文件。" if not file["size"] else "请在 Mini Harness 网页下载。"
+        if file["size"] and attempts < 3:
+            stage = "上传附件" if key is None else "发送附件消息"
+            try:
+                if key is None:
+                    key = await transport.upload_resource(path, file["name"], file["mime_type"], image=image)
+                    self.inbox.resource_saved(file_id, key, attempts)
+                stage = "发送附件消息"
+                await transport.reply_resource(
+                    item["message_id"], uuid5(NAMESPACE_URL, f"mini-harness/feishu/{run_id}/file/{file_id}").hex,
+                    key, image=image,
+                )
+            except FeishuReplyUnavailable:
+                self.inbox.resource_saved(file_id, key, attempts, delivered=True)
+                return
+            except (OSError, FeishuTransportError) as error:
+                permission_error = getattr(error, "code", None) in {403, 230027, 99991672, 99991679}
+                attempts = 3 if permission_error else attempts + 1
+                self.inbox.resource_saved(file_id, key, attempts)
+                if attempts < 3:
+                    raise
+                code = getattr(error, "code", None)
+                if permission_error:
+                    scopes = getattr(error, "scopes", ())
+                    required = f"飞书要求以下应用身份权限之一：{'、'.join(scopes)}。" if scopes else "请检查机器人应用身份权限。"
+                    failure = (f"{stage}被飞书拒绝（错误码 {code}）。{required}"
+                               "请确认当前机器人应用的权限已获批准并发布生效。当前附件可在 Mini Harness 网页下载。")
+                elif code is not None:
+                    failure = f"{stage}失败（飞书错误码 {code}），请在 Mini Harness 网页下载。"
+            else:
+                self.inbox.resource_saved(file_id, key, attempts, delivered=True)
+                return
+        await self._reply(item, transport, f"file-unavailable:{file_id}",
+                          f"附件「{file['name']}」未能发送。{failure}")
+        self.inbox.resource_saved(file_id, key, attempts, delivered=True)
+
+    async def _progress(self, item: dict, transport, events: list[dict], status: str, *, flush: bool):
         message_id = item["progress_message_id"]
         if message_id == "" or (not flush and time() - item["progress_at"] < PROGRESS_INTERVAL):
             return
-        run_id = item["run_id"]
-        events = self.inbox.progress_events(run_id, item["progress_seq"])
-        if not events:
+        if not events or events[-1]["seq"] <= item["progress_seq"]:
             return
-        # A status transition may have landed after _process read the run.
-        status = next((event["data"]["status"] for event in reversed(events) if event["type"] == "status"), status)
         card = progress_card(events, status)
         if card is None:
             return
@@ -463,17 +790,19 @@ class FeishuService:
         if message_id is None:
             # A lost reply response leaves the card ID unknown. Reserve the single
             # send before calling Feishu so a restart cannot create another card.
-            self.inbox.progress_saved(run_id, seq, "")
+            self.inbox.progress_saved(item, seq, "")
             try:
                 message_id = await transport.reply(
-                    item["message_id"], "", uuid5(NAMESPACE_URL, f"mini-harness/feishu/{run_id}/progress-card").hex,
+                    item["message_id"], "", uuid5(
+                        NAMESPACE_URL, f"mini-harness/feishu/{item['run_id']}/progress-card/{item['progress_start']}"
+                    ).hex,
                     card=card,
                 )
             except FeishuTransportError as error:
                 logger.warning("Could not send Feishu tool progress (%s)", error.code)
                 return
             if message_id:
-                self.inbox.progress_saved(run_id, seq, message_id)
+                self.inbox.progress_saved(item, seq, message_id)
             return
 
         try:
@@ -484,7 +813,7 @@ class FeishuService:
             logger.warning("Could not update Feishu tool progress (%s)", error.code)
             if not flush:
                 seq = item["progress_seq"]
-        self.inbox.progress_saved(run_id, seq, message_id)
+        self.inbox.progress_saved(item, seq, message_id)
 
     async def _reply(self, item: dict, transport, key: str, text: str, *, finished: bool = False,
                      markdown: bool = False, cards: list[dict] | None = None):
@@ -505,3 +834,4 @@ class FeishuService:
                 self.inbox.delivered(run_id, key, len(parts), finished=finished)
                 return
             self.inbox.delivered(run_id, key, index + 1, finished=finished and index + 1 == len(parts))
+            item.update(reply_key=key, reply_parts=index + 1)

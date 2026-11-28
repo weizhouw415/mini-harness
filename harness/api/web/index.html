@@ -178,11 +178,14 @@
         <button id="tab-memory" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-memory" tabindex="-1">
           <span class="settings-tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M12 20V4m0 2a3 3 0 0 0-5-1 3 3 0 0 0-2 5 3.5 3.5 0 0 0 1 6 3 3 0 0 0 6 2m0-12a3 3 0 0 1 5-1 3 3 0 0 1 2 5 3.5 3.5 0 0 1-1 6 3 3 0 0 1-6 2"/></svg></span><span>记忆<small>记忆与个性化</small></span>
         </button>
+        <button id="tab-power" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-power" tabindex="-1">
+          <span class="settings-tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M12 3v9m-4.7-6a8 8 0 1 0 9.4 0"/></svg></span><span>后台运行<small>电源与睡眠</small></span>
+        </button>
         <button id="tab-feishu" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-feishu" tabindex="-1">
           <span class="settings-tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.7-3.4A7.5 7.5 0 1 1 20 11.5Z"/><path d="M9 11.5h7"/></svg></span><span>飞书 IM<small>机器人连接</small></span>
         </button>
       </nav>
-      <div class="settings-content">
+      <div class="settings-content" tabindex="0" role="region" aria-label="设置内容">
         <section id="panel-providers" class="settings-panel" role="tabpanel" aria-labelledby="tab-providers">
           <div id="provider-list-view">
             <div class="settings-panel-header"><div><h3 class="settings-panel-heading">模型供应商</h3><p class="settings-panel-description">管理模型连接，选择任务使用的供应商。</p></div><button id="add-provider" class="primary" type="button">添加供应商</button></div>
@@ -199,8 +202,10 @@
             <input id="api-key" type="password" autocomplete="off" maxlength="8192" aria-describedby="key-hint">
             <p id="key-hint"></p>
             <label id="clear-key-label" hidden><input id="clear-key" type="checkbox"> 清除已保存的 API Key</label>
-            <label for="model-name">模型名</label>
-            <input id="model-name" required maxlength="256" placeholder="模型 ID">
+            <div class="provider-model-header"><div><h4>模型</h4><p>添加此供应商的模型，选择一个作为默认模型。</p></div><button id="fetch-models" type="button">获取模型列表</button></div>
+            <div id="provider-model-list" class="provider-model-list" aria-live="polite"></div>
+            <div class="provider-model-add"><input id="new-model-id" maxlength="256" placeholder="输入模型 ID" aria-label="模型 ID"><button id="add-model" type="button">添加模型</button></div>
+            <p id="provider-probe-result" role="status"></p>
             <div class="dialog-actions settings-panel-actions"><button id="cancel-provider" type="button">返回</button><button class="primary" type="submit">保存</button></div>
           </form>
         </section>
@@ -224,6 +229,16 @@
             <div class="dialog-actions settings-panel-actions"><button class="primary" type="submit">保存更改</button></div>
           </form>
         </section>
+        <section id="panel-power" class="settings-panel" role="tabpanel" aria-labelledby="tab-power" hidden>
+          <div class="settings-panel-header"><div><h3 class="settings-panel-heading">后台运行</h3><p class="settings-panel-description">让飞书和浏览器任务在锁屏后继续运行。</p></div></div>
+          <p id="power-unavailable" class="settings-note" hidden>此设置适用于在 macOS 上运行的本地 Mini Harness。</p>
+          <form id="power-settings-form" hidden>
+            <label class="capability-option" for="keep-awake"><span><strong>运行时阻止自动睡眠</strong><small>允许锁屏和屏幕熄灭，服务停止后恢复系统原有行为。</small></span><input id="keep-awake" type="checkbox" role="switch"></label>
+            <p class="settings-note">合盖、手动睡眠和低电量仍可能暂停任务。需要操作桌面的任务请保持屏幕解锁。</p>
+            <p id="power-inactive" class="settings-note" role="status" hidden>已配置阻止自动睡眠，但当前未生效。请重新保存重试。</p>
+            <div class="dialog-actions settings-panel-actions"><button class="primary" type="submit">保存更改</button></div>
+          </form>
+        </section>
         <section id="panel-feishu" class="settings-panel" role="tabpanel" aria-labelledby="tab-feishu" hidden>
           <div class="settings-panel-header">
             <div><h3 class="settings-panel-heading">飞书 IM</h3><p class="settings-panel-description">在飞书里提交任务并接收进度和结果。</p></div>
@@ -237,11 +252,13 @@
               </div>
               <div>
                 <h4 id="feishu-scan-heading">扫码连接机器人</h4>
-                <p>用飞书扫一扫。授权后，扫码账号即可与机器人单聊。</p>
+                <p id="feishu-scan-description">用飞书扫一扫。新机器人会同时申请发送附件所需的权限。</p>
                 <div class="feishu-scan-actions">
+                  <button id="feishu-upload-scope" class="primary" type="button" disabled hidden>扫码补授权</button>
                   <button id="feishu-scan-start" class="primary" type="button" disabled>生成二维码</button>
                   <button id="feishu-scan-cancel" type="button" hidden>取消扫码</button>
                 </div>
+                <a class="feishu-scan-link" id="feishu-upload-console" target="_blank" rel="noopener noreferrer" hidden>在飞书开放平台开通上传权限</a>
               </div>
             </div>
             <div id="feishu-scan-result" class="feishu-scan-result" hidden>
@@ -260,7 +277,7 @@
             <details>
               <summary>管理已有机器人</summary>
               <div class="feishu-manual-fields">
-                <p class="settings-note">在飞书企业自建应用中启用机器人。保存配置并连接后，在飞书后台启用长连接，订阅接收消息 <code>im.message.receive_v1</code> 和卡片回传 <code>card.action.trigger</code>。开通单聊消息读取、应用身份发消息和发送、删除消息表情回复权限后发布应用。 <a href="https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-" target="_blank" rel="noopener noreferrer">长连接配置指南</a></p>
+                <p class="settings-note">在飞书企业自建应用中启用机器人。保存配置并连接后，在飞书后台启用长连接，订阅接收消息 <code>im.message.receive_v1</code> 和卡片回传 <code>card.action.trigger</code>。开通单聊消息读取、应用身份发消息、发送和删除表情回复及上传文件 V2（<code>im:resource:upload</code>）权限后发布应用。 <a href="https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-" target="_blank" rel="noopener noreferrer">长连接配置指南</a></p>
                 <label class="capability-option" for="feishu-enabled"><span><strong>启用飞书连接</strong><small>允许名单内的用户可以与机器人单聊。</small></span><input id="feishu-enabled" type="checkbox" role="switch"></label>
                 <label for="feishu-app-id">App ID</label>
                 <input id="feishu-app-id" maxlength="128" pattern="cli_[A-Za-z0-9_]+" placeholder="cli_…" spellcheck="false">

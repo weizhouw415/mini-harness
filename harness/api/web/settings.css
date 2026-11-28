@@ -2,11 +2,17 @@
 #model-dialog.settings-dialog {
   width: min(860px, calc(100% - 32px));
   max-width: none;
-  max-height: min(760px, calc(100% - 32px));
+  height: min(760px, calc(100dvh - 32px));
+  max-height: calc(100dvh - 32px);
   padding: 0;
   overflow: hidden;
   border-radius: 18px;
   box-shadow: 0 24px 80px #201a4038;
+}
+
+#model-dialog.settings-dialog[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
 .settings-header {
@@ -52,8 +58,8 @@
 .settings-layout {
   display: grid;
   grid-template-columns: 190px minmax(0, 1fr);
-  min-height: 455px;
-  max-height: calc(min(760px, 100dvh - 32px) - 80px);
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
 }
 
 .settings-nav {
@@ -91,8 +97,11 @@
 
 .settings-content {
   min-width: 0;
-  overflow: auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   padding: 28px 32px 30px;
   scrollbar-width: thin;
 }
@@ -190,15 +199,16 @@
 #model-dialog #model-error { margin-top: 16px; }
 
 @media (max-width: 600px) {
-  #model-dialog.settings-dialog { width: calc(100% - 24px); max-height: calc(100% - 24px); }
+  #model-dialog.settings-dialog { width: calc(100% - 24px); height: calc(100dvh - 24px); max-height: calc(100dvh - 24px); }
   .settings-header { padding: 18px 20px 15px; }
   .settings-layout {
     display: flex;
     flex-direction: column;
     min-height: 0;
-    max-height: calc(100dvh - 100px);
+    overflow: hidden;
   }
   .settings-nav {
+    flex: none;
     flex-direction: row;
     gap: 4px;
     padding: 10px 12px;
@@ -207,7 +217,7 @@
     border-bottom: 1px solid var(--line);
   }
   .settings-tab { justify-content: center; width: auto; min-width: max-content; min-height: 38px; padding: 8px 11px; }
-  .settings-content { padding: 22px 20px 24px; }
+  .settings-content { flex: 1; padding: 22px 20px 24px; }
   .settings-panel-header { flex-wrap: wrap; }
 }
 
@@ -301,7 +311,7 @@
   background: #fff;
 }
 #feishu-scan-status.feishu-scan-error { color: var(--danger); }
-#feishu-scan-link { display: inline-block; margin-top: 6px; color: var(--accent); font-size: 13px; }
+#feishu-scan-link, .feishu-scan-link { display: inline-block; margin-top: 6px; color: var(--accent); font-size: 13px; }
 
 .feishu-policy { display: flex; align-items: flex-start; gap: 8px; padding: 14px 2px; color: var(--muted); }
 .feishu-policy .icon { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--accent); }
@@ -316,3 +326,19 @@
   .feishu-scan-icon { width: 34px; height: 34px; border-radius: 9px; }
   .feishu-scan-result { flex-direction: column; align-items: flex-start; }
 }
+
+#model-dialog .provider-model-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 22px 0 10px; }
+#model-dialog .provider-model-header h4 { margin: 0 0 4px; font-size: 14px; }
+#model-dialog .provider-model-header p, #model-dialog .provider-model-empty { margin: 0; color: var(--muted); font-size: 12px; }
+#model-dialog .provider-model-list { border: 1px solid var(--line); border-radius: 10px; max-height: 260px; overflow: auto; }
+#model-dialog .provider-model-empty { padding: 16px; }
+#model-dialog .provider-model-row { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border-bottom: 1px solid var(--line); }
+#model-dialog .provider-model-row:last-child { border-bottom: 0; }
+#model-dialog .provider-model-choice { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; margin: 0; cursor: pointer; }
+#model-dialog .provider-model-choice input { width: auto; margin: 0; }
+#model-dialog .provider-model-id { overflow-wrap: anywhere; }
+#model-dialog .provider-model-default { color: var(--accent); font-size: 11px; white-space: nowrap; }
+#model-dialog .provider-model-row button, #model-dialog .provider-model-add button { flex: none; padding: 6px 9px; }
+#model-dialog .provider-model-add { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+#model-dialog .provider-model-add input { min-width: 0; flex: 1; }
+#model-dialog #provider-probe-result { margin: 8px 0 0; color: var(--muted); font-size: 12px; }

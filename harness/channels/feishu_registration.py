@@ -3,11 +3,16 @@ from __future__ import annotations
 import asyncio
 from base64 import b64encode
 from io import BytesIO
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from harness.channels.feishu import FeishuService, FeishuSettings
 from harness.storage.sqlite import Conflict, NotFound
+
+
+UPLOAD_SCOPE = "im:resource:upload"
+RegistrationMode = Literal["create", "upload"]
 
 
 class FeishuRegistration:
@@ -16,11 +21,14 @@ class FeishuRegistration:
         self.task: asyncio.Task | None = None
         self.state: dict = {}
 
-    def start(self) -> dict:
+    def start(self, mode: RegistrationMode = "create") -> dict:
         if self.task and not self.task.done():
             raise Conflict("已有飞书扫码配置正在进行，请先取消或完成。")
-        self.state = {"id": uuid4().hex, "status": "starting"}
-        self.task = asyncio.create_task(self._register(self.service.config), name="feishu-registration")
+        config = self.service.config
+        if mode == "upload" and not config.app_id:
+            raise Conflict("请先连接飞书机器人。")
+        self.state = {"id": uuid4().hex, "status": "starting", "mode": mode}
+        self.task = asyncio.create_task(self._register(config, mode), name="feishu-registration")
         return self.state.copy()
 
     def status(self, registration_id: str) -> dict:
@@ -40,9 +48,9 @@ class FeishuRegistration:
             await asyncio.gather(self.task, return_exceptions=True)
 
     def _finish(self, status: str, **details):
-        self.state = {"id": self.state["id"], "status": status, **details}
+        self.state = {"id": self.state["id"], "mode": self.state["mode"], "status": status, **details}
 
-    async def _register(self, previous: FeishuSettings):
+    async def _register(self, previous: FeishuSettings, mode: RegistrationMode):
         try:
             import qrcode
             from lark_oapi import aregister_app
@@ -66,23 +74,38 @@ class FeishuRegistration:
 
         try:
             async with asyncio.timeout(3660):
+                if mode == "upload":
+                    options = {"app_id": previous.app_id, "addons": {
+                        "preset": False, "scopes": {"tenant": [UPLOAD_SCOPE]},
+                    }}
+                else:
+                    options = {
+                        "create_only": True,
+                        "app_preset": {"name": "Mini Harness", "desc": "通过飞书单聊提交 Mini Harness 任务"},
+                        "addons": {
+                            "preset": False,
+                            "scopes": {"tenant": ["im:message.p2p_msg:readonly", "im:message:send_as_bot",
+                                                  "im:message.reactions:write_only", UPLOAD_SCOPE]},
+                            "events": {"items": {"tenant": ["im.message.receive_v1"]}},
+                            "callbacks": {"items": ["card.action.trigger"]},
+                        },
+                    }
                 result = await aregister_app(
                     on_qr_code=show_code,
                     on_status_change=check_brand,
                     source="mini-harness",
-                    app_preset={"name": "Mini Harness", "desc": "通过飞书单聊提交 Mini Harness 任务"},
-                    addons={
-                        "preset": False,
-                        "scopes": {"tenant": ["im:message.p2p_msg:readonly", "im:message:send_as_bot",
-                                              "im:message.reactions:write_only"]},
-                        "events": {"items": {"tenant": ["im.message.receive_v1"]}},
-                        "callbacks": {"items": ["card.action.trigger"]},
-                    },
-                    create_only=True,
+                    **options,
                 )
             user = result.get("user_info") or {}
             if user.get("tenant_brand") == "lark":
                 raise UnsupportedTenant
+            if mode == "upload":
+                if result.get("client_id") != previous.app_id:
+                    raise Conflict("扫码应用与当前机器人不一致。请打开飞书开放平台，为原机器人开通上传文件权限。")
+                self._finish("saving")
+                await self.service.refresh_connection(expected=previous)
+                self._finish("completed", config=self.service.status())
+                return
             config = FeishuSettings(
                 enabled=True, app_id=result["client_id"], app_secret=result["client_secret"],
                 allowed_open_ids=[user["open_id"]],
@@ -99,7 +122,9 @@ class FeishuRegistration:
         except Conflict as error:
             self._finish("error", error=str(error))
         except Exception:
-            self._finish("error", error="飞书扫码配置失败，请重新生成二维码或使用手动配置。")
+            error = ("补授权失败。请使用有应用管理权限的飞书账号扫码，或在开放平台手动开通上传文件权限。"
+                     if mode == "upload" else "飞书扫码配置失败，请重新生成二维码或使用手动配置。")
+            self._finish("error", error=error)
 
 
 class UnsupportedTenant(ValueError):

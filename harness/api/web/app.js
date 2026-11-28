@@ -1383,7 +1383,7 @@ function showProviderList() {
     if (provider.id === modelConfig.active_provider_id) {
       heading.append(element("span", "使用中", "provider-active"));
     }
-    const detail = element("p", provider.model + " · " + provider.base_url, "provider-detail");
+    const detail = element("p", provider.model + " · " + provider.base_url + " · " + (provider.models || [provider.model]).length + " 个模型", "provider-detail");
     const actions = element("div", undefined, "provider-actions");
     function button(label, action) {
       const control = element("button", label);
@@ -1406,7 +1406,11 @@ function editProvider(provider = null) {
   $("provider-form-title").textContent = provider ? "编辑供应商" : "添加供应商";
   $("provider-name").value = provider?.name || "";
   $("base-url").value = provider?.base_url || defaultModelBaseUrl;
-  $("model-name").value = provider?.model || "";
+  providerModels = [...(provider?.models || [])];
+  providerDefaultModel = provider?.model || "";
+  $("new-model-id").value = "";
+  $("provider-probe-result").textContent = "";
+  renderProviderModels();
   $("api-key").value = "";
   $("key-hint").textContent = provider?.has_api_key
     ? "当前地址已保存密钥。留空会保留密钥，修改地址后需要重新输入。"
@@ -1469,6 +1473,7 @@ $("cancel-provider").addEventListener("click", showProviderList);
 const settingsForms = {
   capabilities: { id: "capabilities-form", path: "/ui/capabilities" },
   memory: { id: "memory-settings-form", path: "/ui/memory/settings" },
+  power: { id: "power-settings-form", path: "/ui/power" },
   feishu: { id: "feishu-settings-form", path: "/v1/settings/feishu" },
 };
 const settingsTabs = ["providers", ...Object.keys(settingsForms)];
@@ -1525,9 +1530,22 @@ function showFeishuSettings(data) {
   $("feishu-clear-secret").checked = false;
   $("feishu-open-ids").value = data.allowed_open_ids.join("\n");
   $("feishu-scan-start").textContent = data.app_id ? "更换机器人" : "生成二维码";
+  $("feishu-scan-start").classList.toggle("primary", !data.app_id);
+  $("feishu-scan-heading").textContent = data.app_id ? "机器人权限" : "扫码连接机器人";
+  $("feishu-scan-description").textContent = data.app_id
+    ? "已有机器人发不出附件时，可扫码补开上传文件权限。"
+    : "用飞书扫一扫。新机器人会同时申请发送附件所需的权限。";
+  const consoleLink = $("feishu-upload-console");
+  consoleLink.hidden = !data.app_id;
+  if (data.app_id) consoleLink.href = "https://open.feishu.cn/app/" + encodeURIComponent(data.app_id)
+    + "/auth?q=im%3Aresource%3Aupload&op_from=openapi";
   updateFeishuSecretHint();
   showFeishuStatus(data);
-  if (!feishuRegistrationId && !feishuScanPending) $("feishu-scan-start").disabled = false;
+  if (!feishuRegistrationId && !feishuScanPending) {
+    $("feishu-scan-start").disabled = false;
+    $("feishu-upload-scope").hidden = !data.app_id;
+    $("feishu-upload-scope").disabled = !data.app_id;
+  }
 }
 
 function showFeishuScan(data) {
@@ -1535,11 +1553,12 @@ function showFeishuScan(data) {
   const link = $("feishu-scan-link");
   const status = $("feishu-scan-status");
   const active = ["starting", "waiting", "saving"].includes(data.status);
+  const upload = data.mode === "upload";
   const message = {
     starting: "正在生成二维码…",
-    waiting: "请用手机飞书扫一扫，并在手机上确认创建。",
-    saving: "已授权，正在保存连接…",
-    completed: "已保存机器人。请在飞书打开机器人，发送一条单聊消息。",
+    waiting: upload ? "请用有应用管理权限的飞书账号扫码，确认开通上传文件 V2。" : "请用手机飞书扫一扫，并在手机上确认创建。",
+    saving: upload ? "已确认授权，正在刷新连接…" : "已授权，正在保存连接…",
+    completed: upload ? "已完成扫码确认。如飞书要求审核或发布，请在开放平台完成。" : "已保存机器人。请在飞书打开机器人，发送一条单聊消息。",
     cancelled: "已取消扫码配置。",
   };
   setText(status, data.error || message[data.status] || "");
@@ -1560,6 +1579,8 @@ function showFeishuScan(data) {
   code.hidden = link.hidden = !data.qr_png;
   $("feishu-scan-start").disabled = active || !settingsLoaded.feishu;
   $("feishu-scan-start").hidden = active;
+  $("feishu-upload-scope").disabled = active || !settingsLoaded.feishu;
+  $("feishu-upload-scope").hidden = active || !savedFeishuConfig?.app_id;
   $("feishu-scan-cancel").hidden = !active || data.status === "saving";
   if (!active) {
     feishuRegistrationId = null;
@@ -1584,13 +1605,14 @@ async function refreshFeishuScan() {
   }
 }
 
-$("feishu-scan-start").addEventListener("click", async () => {
+async function startFeishuScan(mode) {
   if (feishuScanPending || feishuRegistrationId) return;
-  if (savedFeishuConfig?.app_id && !window.confirm("扫码创建的机器人会替换当前飞书连接。继续生成二维码？")) return;
+  if (mode === "create" && savedFeishuConfig?.app_id &&
+      !window.confirm("扫码创建的机器人会替换当前飞书连接。继续生成二维码？")) return;
   feishuScanPending = true;
-  showFeishuScan({ status: "starting" });
+  showFeishuScan({ status: "starting", mode });
   try {
-    const data = await api(feishuRegistrationPath, { method: "POST" });
+    const data = await api(feishuRegistrationPath + (mode === "upload" ? "?mode=upload" : ""), { method: "POST" });
     feishuRegistrationId = data.id;
     sessionStorage.setItem("feishu-registration", data.id);
     showFeishuScan(data);
@@ -1600,7 +1622,10 @@ $("feishu-scan-start").addEventListener("click", async () => {
     feishuScanPending = false;
     void refreshFeishuScan();
   }
-});
+}
+
+$("feishu-scan-start").addEventListener("click", () => void startFeishuScan("create"));
+$("feishu-upload-scope").addEventListener("click", () => void startFeishuScan("upload"));
 
 $("feishu-scan-cancel").addEventListener("click", async () => {
   if (!feishuRegistrationId || feishuScanPending) return;
@@ -1634,6 +1659,13 @@ async function refreshFeishuStatus() {
   } finally {
     feishuStatusPending = false;
   }
+}
+
+function showPowerSettings(data) {
+  $("power-settings-form").hidden = !data.supported;
+  $("power-unavailable").hidden = data.supported;
+  $("keep-awake").checked = data.enabled;
+  $("power-inactive").hidden = !data.enabled || data.active;
 }
 
 async function selectSettingsTab(name, focus = false) {
@@ -1671,6 +1703,8 @@ async function selectSettingsTab(name, focus = false) {
       $("memory-enabled").checked = data.enabled;
       $("memory-automatic").checked = data.automatic;
       $("memory-personal").checked = data.personal;
+    } else if (name === "power") {
+      showPowerSettings(data);
     } else {
       showFeishuSettings(data);
     }
@@ -1718,6 +1752,7 @@ async function saveSettingsForm(event, name, body) {
     const data = await api(settingsForms[name].path, { method: "PUT", body });
     if (session === settingsSession) {
       if (name === "feishu") showFeishuSettings(data);
+      if (name === "power") showPowerSettings(data);
       if (activeSettingsTab === name) settingsStatus("更改已保存。");
     }
     notice();
@@ -1742,6 +1777,9 @@ $("memory-settings-form").addEventListener("submit", (event) => void saveSetting
   enabled: $("memory-enabled").checked,
   automatic: $("memory-automatic").checked,
   personal: $("memory-personal").checked,
+}));
+$("power-settings-form").addEventListener("submit", (event) => void saveSettingsForm(event, "power", {
+  enabled: $("keep-awake").checked,
 }));
 $("feishu-app-id").addEventListener("input", updateFeishuSecretHint);
 $("feishu-app-secret").addEventListener("input", updateFeishuSecretHint);
@@ -1770,9 +1808,82 @@ $("feishu-settings-form").addEventListener("submit", (event) => {
     allowed_open_ids: openIds,
   });
 });
+let providerModels = [];
+let providerDefaultModel = "";
+
+function renderProviderModels() {
+  const list = $("provider-model-list");
+  list.replaceChildren();
+  if (!providerModels.length) {
+    list.append(element("p", "暂无模型。可以手动添加或从供应商获取。", "provider-model-empty"));
+    return;
+  }
+  for (const id of providerModels) {
+    const row = element("div", undefined, "provider-model-row");
+    const label = element("label", undefined, "provider-model-choice");
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "default-model";
+    radio.checked = id === providerDefaultModel;
+    radio.setAttribute("aria-label", `将 ${id} 设为默认模型`);
+    radio.addEventListener("change", () => { providerDefaultModel = id; renderProviderModels(); });
+    label.append(radio, element("span", id, "provider-model-id"));
+    if (id === providerDefaultModel) label.append(element("span", "默认", "provider-model-default"));
+    const test = element("button", "测试");
+    test.type = "button";
+    test.setAttribute("aria-label", `测试模型 ${id}`);
+    test.addEventListener("click", () => void probeModel(false, id, test));
+    const remove = element("button", "移除");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `移除模型 ${id}`);
+    remove.addEventListener("click", () => {
+      providerModels = providerModels.filter((item) => item !== id);
+      if (providerDefaultModel === id) providerDefaultModel = providerModels[0] || "";
+      renderProviderModels();
+    });
+    row.append(label, test, remove);
+    list.append(row);
+  }
+}
+$("add-model").addEventListener("click", () => {
+  const id = $("new-model-id").value.trim();
+  if (!id) return;
+  if (!providerModels.includes(id)) providerModels.push(id);
+  if (!providerDefaultModel) providerDefaultModel = id;
+  $("new-model-id").value = "";
+  modelError();
+  renderProviderModels();
+});
+$("new-model-id").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); $("add-model").click(); }
+});
+async function probeModel(listModels, model = "", button = $("fetch-models")) {
+  button.disabled = true;
+  $("provider-probe-result").textContent = listModels ? "正在获取模型…" : `正在测试 ${model}…`;
+  modelError();
+  try {
+    const result = await api(listModels ? "/ui/providers/models" : "/ui/providers/test", {
+      method: "POST", timeout: 25000, body: {
+        provider_id: editingProviderId, base_url: $("base-url").value.trim(),
+        api_key: $("api-key").value.trim() || ($("clear-key").checked ? "" : null), model,
+      },
+    });
+    if (listModels) {
+      providerModels = [...new Set([...providerModels, ...result.models])];
+      if (!providerDefaultModel && providerModels.length) providerDefaultModel = providerModels[0];
+      renderProviderModels();
+      $("provider-probe-result").textContent = `获取到 ${result.models.length} 个模型，请选择默认模型并保存。`;
+    } else $("provider-probe-result").textContent = `${model} 连接成功，模型已返回响应。`;
+  } catch (error) {
+    $("provider-probe-result").textContent = "";
+    modelError(error.message);
+  } finally { button.disabled = false; }
+}
+$("fetch-models").addEventListener("click", () => void probeModel(true));
 $("model-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const submit = $("model-form").querySelector("[type=submit]");
+  if (!providerDefaultModel) { modelError("请至少添加一个模型并选择默认模型。"); return; }
   submit.disabled = true;
   modelError();
   try {
@@ -1782,7 +1893,8 @@ $("model-form").addEventListener("submit", async (event) => {
       body: {
         name: $("provider-name").value.trim(),
         base_url: $("base-url").value.trim(),
-        model: $("model-name").value.trim(),
+        model: providerDefaultModel,
+        models: providerModels,
         api_key: $("api-key").value.trim() || ($("clear-key").checked ? "" : null),
       },
     });

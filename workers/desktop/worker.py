@@ -11,6 +11,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from harness.config import runtime_home
 from harness.core.approval_shell import is_safe_bash
 from harness.execution.protocol import MAX_IMAGE_BYTES
 from workers.common.actions import GUI_ACTIONS, point_fields, scroll_deltas, text_field
@@ -44,7 +45,7 @@ class Run:
 class WorkerBackend:
     def __init__(self, workspace_root: Path | None = None):
         self.workspace_root = Path(
-            workspace_root or os.getenv("MINI_WORKER_WORKSPACE_ROOT") or Path.home() / ".mini-harness" / "workspaces"
+            workspace_root or os.getenv("MINI_WORKER_WORKSPACE_ROOT") or runtime_home() / "workspaces"
         ).expanduser().resolve()
         self.pause_file = Path(os.getenv("MINI_DESKTOP_PAUSE_FILE") or self.workspace_root / ".paused").expanduser().resolve()
         self.desktop_enabled = env_flag("MINI_DESKTOP_CONTROL")
@@ -343,7 +344,7 @@ class WorkerBackend:
     def _bash_environment() -> dict[str, str]:
         names = {
             "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)",
-            "TMP", "TEMP", "LANG", "TERM", "LOCALAPPDATA", "APPDATA",
+            "TMPDIR", "TMP", "TEMP", "LANG", "TERM", "LOCALAPPDATA", "APPDATA",
         }
         return {name: value for name, value in os.environ.items() if name.upper() in names}
 
