@@ -4,7 +4,7 @@ import json
 import re
 import sqlite3
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -54,7 +54,8 @@ class RunStore:
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY, created_at TEXT NOT NULL,
-                    channel TEXT NOT NULL DEFAULT 'web' CHECK(channel IN ('web', 'feishu'))
+                    channel TEXT NOT NULL DEFAULT 'web' CHECK(channel IN ('web', 'feishu')),
+                    provider_id TEXT
                 );
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY,
@@ -70,6 +71,7 @@ class RunStore:
                     approval TEXT,
                     approval_mode TEXT NOT NULL DEFAULT 'legacy'
                         CHECK(approval_mode IN ('legacy', 'manual', 'auto', 'allow')),
+                    model_provider_id TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -112,6 +114,10 @@ class RunStore:
                             SELECT runs.session_id FROM runs JOIN feishu_inbox ON feishu_inbox.run_id = runs.id
                         )
                     """)
+            if "provider_id" not in session_columns:
+                db.execute("ALTER TABLE sessions ADD COLUMN provider_id TEXT")
+            if "model_id" not in session_columns:
+                db.execute("ALTER TABLE sessions ADD COLUMN model_id TEXT")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
             if "approval_mode" not in columns:
                 db.execute("""
@@ -123,6 +129,10 @@ class RunStore:
                     ALTER TABLE runs ADD COLUMN worker_target TEXT
                         CHECK(worker_target IN ('auto', 'browser', 'desktop'))
                 """)
+            if "model_provider_id" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN model_provider_id TEXT")
+            if "model_id" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN model_id TEXT")
 
     @contextmanager
     def connect(self):
@@ -135,12 +145,39 @@ class RunStore:
         finally:
             db.close()
 
+    def create_session(self, channel: SessionChannel, *, db: sqlite3.Connection | None = None) -> str:
+        session_id = uuid4().hex
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            connection.execute("INSERT INTO sessions (id, created_at, channel) VALUES (?, ?, ?)",
+                               (session_id, now(), channel))
+        return session_id
+
+    def session_provider(self, session_id: str, *, db: sqlite3.Connection | None = None) -> str | None:
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            row = connection.execute("SELECT provider_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if row is None:
+                raise NotFound("Session not found.")
+            return row["provider_id"]
+
+    def session_model(self, session_id: str, *, db: sqlite3.Connection | None = None) -> str | None:
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            row = connection.execute("SELECT model_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if row is None:
+                raise NotFound("Session not found.")
+            return row["model_id"]
+
+    def set_session_provider(self, session_id: str, provider_id: str | None, *, model_id: str | None = None,
+                             db: sqlite3.Connection | None = None):
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            result = connection.execute("UPDATE sessions SET provider_id = ?, model_id = ? WHERE id = ?", (provider_id, model_id, session_id))
+            if result.rowcount != 1:
+                raise NotFound("Session not found.")
+
     def create(self, task: str, session_id: str | None, worker_id: str | None,
                approval_mode: ApprovalMode = "legacy", *, upload_ids: list[str] | None = None,
                worker_target: str | None = None, memory_input: str | None = None,
                run_id: str | None = None, channel: SessionChannel = "web") -> dict:
         run_id, workspace_id = run_id or uuid4().hex, uuid4().hex
-        created = now()
         upload_ids = upload_ids or []
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -160,21 +197,26 @@ class RunStore:
                 upload_bytes += upload["size"]
             if upload_bytes > MAX_UPLOAD_BYTES:
                 raise Conflict("Total attachments exceed 40 MiB.")
+            provider_id = None
+            model_id = None
             if session_id is None:
-                session_id = uuid4().hex
-                db.execute("INSERT INTO sessions (id, created_at, channel) VALUES (?, ?, ?)",
-                           (session_id, created, channel))
+                session_id = self.create_session(channel, db=db)
             else:
-                session = db.execute("SELECT channel FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                session = db.execute("SELECT channel, provider_id, model_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
                 if session is None:
                     raise NotFound("Session not found.")
                 if session["channel"] != channel:
                     raise Conflict("Send new messages through the session's original channel.")
+                provider_id = session["provider_id"]
+                model_id = session["model_id"]
+            created = now()
             try:
                 db.execute(
                     """INSERT INTO runs (id, session_id, requested_worker, worker_target, workspace_id, task,
-                       status, approval_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
-                    (run_id, session_id, worker_id, worker_target, workspace_id, task, approval_mode, created, created),
+                       status, approval_mode, model_provider_id, model_id, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                    (run_id, session_id, worker_id, worker_target, workspace_id, task, approval_mode,
+                     provider_id, model_id, created, created),
                 )
             except sqlite3.IntegrityError as error:
                 raise Conflict("This session already has an unfinished run.") from error
@@ -186,7 +228,9 @@ class RunStore:
 
     def get(self, run_id: str, *, include_files: bool = False) -> dict:
         with self.connect() as db:
-            row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            row = db.execute("""
+                SELECT r.*, s.channel FROM runs r JOIN sessions s ON r.session_id = s.id WHERE r.id = ?
+            """, (run_id,)).fetchone()
             if row is None:
                 raise NotFound("Run not found.")
             run = dict(row)

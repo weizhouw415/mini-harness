@@ -12,7 +12,7 @@ import httpx
 from harness.api.server import create_app
 from harness.channels.feishu import approval_code
 from harness.channels.feishu_transport import FeishuCardUnavailable, FeishuReplyUnavailable
-from harness.config import Settings
+from harness.config import ModelConfig, Settings
 from tests.harness_support import eventually, tool_call
 from tests.test_approvals import API_TOKEN, ApprovalWorker
 
@@ -29,6 +29,8 @@ class FakeFeishuTransport:
         self.replies = []
         self.progress_cards = []
         self.card_updates = []
+        self.activity = []
+        self.uploaded = {}
         self.uneditable_cards = set()
         self.recalled = set()
         self.stopped = False
@@ -48,12 +50,21 @@ class FakeFeishuTransport:
         if message_id in self.recalled:
             raise FeishuReplyUnavailable("原消息已撤回")
         self.replies.append((message_id, text, uuid))
+        self.activity.append(("card" if card and card.get("config") else "reply", message_id, text))
         reply_id = f"om_{uuid}"
         if card:
             self.cards.append((message_id, card["body"]["elements"]))
             if card.get("config", {}).get("update_multi"):
                 self.progress_cards.append((reply_id, card))
         return reply_id
+
+    async def upload_resource(self, path, name, mime_type, *, image=False):
+        key = f"resource-{len(self.uploaded)}"
+        self.uploaded[key] = (name, path.read_bytes())
+        return key
+
+    async def reply_resource(self, message_id, uuid, key, *, image=False):
+        self.activity.append(("image" if image else "file", message_id, self.uploaded[key]))
 
     async def update_card(self, message_id, card):
         self.card_updates.append((message_id, card))
@@ -88,10 +99,15 @@ class ProgressWorker(BrowserWorker):
 
 
 class FeishuModel:
+    def __init__(self):
+        self.prompts = {}
+
     async def complete(self, messages, tools):
         last = messages[-1]
         if last["role"] == "tool":
             return {"role": "assistant", "content": "首条回复"}
+        if isinstance(last["content"], str):
+            self.prompts[last["content"]] = [item["content"] for item in messages if item["role"] == "user"]
         if last["content"] == "第一条消息":
             return tool_call("feishu-risk", "bash", {"command": "rm -rf -- /"})
         if last["content"] == "普通操作":
@@ -108,6 +124,7 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.settings = Settings(data_dir=Path(directory), api_token=API_TOKEN)
         self.worker = BrowserWorker()
+        self.model = FeishuModel()
         self.transports = []
 
     def app(self):
@@ -116,7 +133,7 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             self.transports.append(transport)
             return transport
 
-        return create_app(self.settings, llm=FeishuModel(), worker_manager=self.worker,
+        return create_app(self.settings, llm=self.model, worker_manager=self.worker,
                           feishu_transport_factory=transport_factory)
 
     @staticmethod
@@ -133,6 +150,96 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
 
         return await eventually(read_status, timeout=8)
 
+    @staticmethod
+    async def reply_to(transport, message_id):
+        return await eventually(
+            lambda: next((text for mid, text, _ in transport.replies if mid == message_id and text), None),
+            timeout=8,
+        )
+
+    async def test_new_resets_context_and_deduplicates_after_restart(self):
+        app = self.app()
+        async with app.router.lifespan_context(app), self.client(app) as client:
+            (await client.put(SETTINGS_URL, json=CONFIG)).raise_for_status()
+            await self.connected(client)
+            transport = self.transports[-1]
+
+            await transport.receive("om_old", ALLOWED[0], "旧会话内容")
+            self.assertEqual(await self.reply_to(transport, "om_old"), "收到 旧会话内容")
+            await transport.receive("om_new", ALLOWED[0], "/new")
+            self.assertIn("新会话", await self.reply_to(transport, "om_new"))
+            await transport.receive("om_new_task", ALLOWED[0], "新会话的第一条消息")
+            self.assertEqual(await self.reply_to(transport, "om_new_task"), "收到 新会话的第一条消息")
+
+        app = self.app()
+        async with app.router.lifespan_context(app), self.client(app) as client:
+            await self.connected(client)
+            transport = self.transports[-1]
+            await transport.receive("om_new", ALLOWED[0], "/new")
+            await transport.receive("om_followup", ALLOWED[0], "新会话的后续消息")
+            self.assertEqual(await self.reply_to(transport, "om_followup"), "收到 新会话的后续消息")
+
+            runs = (await client.get("/v1/runs")).raise_for_status().json()
+            sessions = {run["task"]: run["session_id"] for run in runs}
+            self.assertCountEqual(sessions, ["旧会话内容", "新会话的第一条消息", "新会话的后续消息"])
+            self.assertNotEqual(sessions["旧会话内容"], sessions["新会话的第一条消息"])
+            self.assertEqual(sessions["新会话的第一条消息"], sessions["新会话的后续消息"])
+            self.assertEqual(self.model.prompts["新会话的第一条消息"], ["新会话的第一条消息"])
+            followup_prompt = self.model.prompts["新会话的后续消息"]
+            self.assertIn("新会话的第一条消息", followup_prompt)
+            self.assertNotIn("旧会话内容", followup_prompt)
+            self.assertNotIn("/new", self.model.prompts)
+
+    async def test_model_selection_stays_in_the_current_feishu_session(self):
+        config = ModelConfig(self.settings)
+        config.create("Stable service", "stable-model", "https://stable.invalid/v1", "fixture-key-stable")
+        config.create("Fast service", "fast-model", "https://fast.invalid/v1", "fixture-key-fast")
+        fast_provider_id = config.providers[1]["id"]
+
+        app = self.app()
+        async with app.router.lifespan_context(app), self.client(app) as client:
+            (await client.put(SETTINGS_URL, json=CONFIG)).raise_for_status()
+            await self.connected(client)
+            transport = self.transports[-1]
+            await transport.receive("om_help", ALLOWED[0], "/help")
+            help_text = await self.reply_to(transport, "om_help")
+            self.assertIn("/new", help_text)
+            self.assertIn("/model", help_text)
+            self.assertIn("/approve", help_text)
+
+            await transport.receive("om_models", ALLOWED[0], "/model list")
+            choices = await self.reply_to(transport, "om_models")
+            self.assertIn("stable-model", choices)
+            self.assertIn("fast-model", choices)
+            self.assertNotIn("fixture-key-", choices)
+            self.assertNotIn("https://", choices)
+
+            await transport.receive("om_select", ALLOWED[0], "/model 2")
+            self.assertIn("fast-model", await self.reply_to(transport, "om_select"))
+            await transport.receive("om_alice_status", ALLOWED[0], "/status")
+            self.assertIn("fast-model", await self.reply_to(transport, "om_alice_status"))
+            await transport.receive("om_bob_model", ALLOWED[1], "/model")
+            self.assertIn("stable-model", await self.reply_to(transport, "om_bob_model"))
+            await transport.receive("om_alice_task", ALLOWED[0], "使用快速模型")
+            self.assertEqual(await self.reply_to(transport, "om_alice_task"), "收到 使用快速模型")
+            await transport.receive("om_bob_task", ALLOWED[1], "使用默认模型")
+            self.assertEqual(await self.reply_to(transport, "om_bob_task"), "收到 使用默认模型")
+
+            runs = (await client.get("/v1/runs")).raise_for_status().json()
+            sessions = {run["task"]: run["session_id"] for run in runs}
+            self.assertCountEqual(sessions, ["使用快速模型", "使用默认模型"])
+            alice_session = sessions["使用快速模型"]
+            self.assertEqual(app.state.store.session_provider(alice_session), fast_provider_id)
+            self.assertIsNone(app.state.store.session_provider(sessions["使用默认模型"]))
+            alice_run = next(run["id"] for run in runs if run["session_id"] == alice_session)
+            self.assertEqual(app.state.store.get(alice_run)["model_provider_id"], fast_provider_id)
+            self.assertEqual(ModelConfig(self.settings).values["model"], "stable-model")
+
+            await transport.receive("om_reset_model", ALLOWED[0], "/model default")
+            self.assertIn("stable-model", await self.reply_to(transport, "om_reset_model"))
+            self.assertIsNone(app.state.store.session_provider(alice_session))
+            self.assertCountEqual(self.model.prompts, ["使用快速模型", "使用默认模型"])
+
     async def test_registration_saves_scanner_as_only_allowed_user(self):
         try:
             import lark_oapi
@@ -144,6 +251,7 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
 
         async def register(**options):
             self.assertEqual(options["addons"]["callbacks"]["items"], ["card.action.trigger"])
+            self.assertIn("im:resource:upload", options["addons"]["scopes"]["tenant"])
             options["on_qr_code"]({"url": verification_url, "expire_in": 3600})
             await confirmed.wait()
             return {"client_id": "cli_scanned", "client_secret": APP_SECRET, "user_info": {"open_id": "ou_scanner"}}
@@ -172,6 +280,40 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
                 response = (await client.get(poll_url)).raise_for_status()
                 self.assertEqual(response.json()["status"], "completed")
                 self.assertNotIn(APP_SECRET, response.text)
+
+    async def test_upload_permission_scan_updates_existing_app_without_changing_local_settings(self):
+        import lark_oapi
+
+        async def register(**options):
+            self.assertEqual(options["app_id"], CONFIG["app_id"])
+            self.assertNotIn("create_only", options)
+            self.assertEqual(options["addons"], {
+                "preset": False, "scopes": {"tenant": ["im:resource:upload"]},
+            })
+            return {"client_id": CONFIG["app_id"], "client_secret": "unused-returned-secret",
+                    "user_info": {"open_id": "ou_manager"}}
+
+        app = self.app()
+        path = SETTINGS_URL + "/registration?mode=upload"
+        async with app.router.lifespan_context(app), self.client(app) as client:
+            self.assertEqual((await client.post(path)).status_code, 409)
+            (await client.put(SETTINGS_URL, json=CONFIG)).raise_for_status()
+            await self.connected(client)
+            config_file = self.settings.data_dir / "feishu.json"
+            original = config_file.read_bytes()
+            with patch.object(lark_oapi, "aregister_app", register):
+                registration = (await client.post(path)).raise_for_status().json()
+                poll_url = SETTINGS_URL + "/registration/" + registration["id"]
+
+                async def read_result():
+                    state = (await client.get(poll_url)).raise_for_status().json()
+                    return state if state["status"] in {"completed", "error"} else None
+
+                result = await eventually(read_result, timeout=5)
+            self.assertEqual((result["mode"], result["status"]), ("upload", "completed"))
+            self.assertEqual(config_file.read_bytes(), original)
+            await self.connected(client)
+            self.assertEqual(self.transports[-1].credentials, (CONFIG["app_id"], APP_SECRET))
 
     async def test_settings_are_authenticated_write_only_and_persisted(self):
         app = self.app()
@@ -215,6 +357,74 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             await self.connected(client)
             self.assertEqual(self.transports[-1].credentials, (CONFIG["app_id"], APP_SECRET))
 
+    async def test_assistant_updates_split_cards_and_files_arrive_before_final(self):
+        finish = asyncio.Event()
+        first, second = "开始制作", "已经登记，正在检查"
+
+        async def complete(messages, tools):
+            call_id = next((message["tool_call_id"] for message in reversed(messages) if message["role"] == "tool"), None)
+            if call_id == "verify":
+                return {"role": "assistant", "content": "最终回复"}
+            if call_id == "make":
+                reply = tool_call("verify", "bash", {"command": "printf verify"})
+                return {**reply, "content": second}
+            reply = tool_call("make", "bash", {"command": "printf make"})
+            return {**reply, "content": first, "reasoning_content": "内部推理不得转发"}
+
+        async def bash(worker_id, run_id, call_id, command, timeout):
+            if command == "printf verify":
+                await finish.wait()
+                return {"exit_code": 0}
+            return {"exit_code": 0, "content": [
+                {"type": "image", "name": "preview.png", "mime_type": "image/png", "data": b"preview"},
+                {"type": "artifact", "path": "deck.pptx", "data": b"slides"},
+            ]}
+
+        self.model.complete = complete
+        self.worker.bash = bash
+        app = self.app()
+        async with app.router.lifespan_context(app), self.client(app) as client:
+            (await client.put(SETTINGS_URL, json=CONFIG)).raise_for_status()
+            await self.connected(client)
+            transport = self.transports[-1]
+            await transport.receive("om_deck", ALLOWED[0], "做 PPT")
+            await eventually(lambda: len(transport.progress_cards) == 2, timeout=8)
+            self.assertEqual(transport.activity, [
+                ("reply", "om_deck", first), ("card", "om_deck", ""),
+                ("image", "om_deck", ("preview.png", b"preview")),
+                ("file", "om_deck", ("deck.pptx", b"slides")),
+                ("reply", "om_deck", second), ("card", "om_deck", ""),
+            ])
+            self.assertIn("printf make", str(transport.progress_cards[0]))
+            self.assertTrue(any(card_id == transport.progress_cards[0][0] and "本阶段完成" in str(card)
+                                for card_id, card in transport.card_updates))
+            self.assertIn("printf verify", str(transport.progress_cards[1]))
+            self.assertNotIn("printf make", str(transport.progress_cards[1]))
+            finish.set()
+            await eventually(lambda: ("reply", "om_deck", "最终回复") in transport.activity, timeout=8)
+            self.assertEqual(len(transport.uploaded), 2)
+
+    async def test_stop_cancels_running_task_and_leaves_followup_queued(self):
+        self.worker = ProgressWorker()
+        app = self.app()
+        async with app.router.lifespan_context(app), self.client(app) as client:
+            (await client.put(SETTINGS_URL, json=CONFIG)).raise_for_status()
+            await self.connected(client)
+            transport = self.transports[-1]
+            await transport.receive("om_work", ALLOWED[0], "执行两条命令")
+            await eventually(lambda: transport.progress_cards, timeout=8)
+            await transport.receive("om_stop_other", ALLOWED[1], "/stop")
+            self.assertIn("没有", await self.reply_to(transport, "om_stop_other"))
+            await transport.receive("om_next", ALLOWED[0], "继续下一条")
+            await transport.receive("om_stop", ALLOWED[0], "/stop")
+            self.assertIn("已取消", await self.reply_to(transport, "om_stop"))
+            await transport.receive("om_stop", ALLOWED[0], "/stop")
+            self.assertIn("已取消", await self.reply_to(transport, "om_work"))
+            self.assertEqual(await self.reply_to(transport, "om_next"), "收到 继续下一条")
+            runs = (await client.get("/v1/runs")).raise_for_status().json()
+            self.assertEqual({run["task"]: run["status"] for run in runs},
+                             {"执行两条命令": "cancelled", "继续下一条": "completed"})
+
     async def test_inbound_text_reuses_sessions_and_approves_from_feishu(self):
         app = self.app()
         async with app.router.lifespan_context(app), self.client(app) as client:
@@ -243,6 +453,10 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("第二条消息", [run["task"] for run in await runs()])
             await eventually(lambda: any(mid == "om_first" and "审批" in text for mid, text, _ in transport.replies),
                              timeout=8)
+            await transport.receive("om_new_busy", ALLOWED[0], "/new")
+            self.assertIn("任务未结束", await self.reply_to(transport, "om_new_busy"))
+            await transport.receive("om_status_busy", ALLOWED[0], "/status")
+            self.assertIn("审批", await self.reply_to(transport, "om_status_busy"))
 
             await eventually(lambda: "om_first" in transport.typing, timeout=8)
             approval = next(elements for mid, elements in transport.cards if mid == "om_first")

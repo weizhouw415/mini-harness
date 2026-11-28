@@ -106,6 +106,37 @@ class WorkerRoutingTest(unittest.IsolatedAsyncioTestCase):
 
 
 class WorkerTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_close_interrupts_tool_before_releasing_workspace(self):
+        started = asyncio.Event()
+        interrupted = asyncio.Event()
+
+        async def bash(*args):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                interrupted.set()
+
+        async def close_run(run_id):
+            self.assertTrue(interrupted.is_set())
+
+        runtime = _Runtime(SimpleNamespace(bash=bash, close_run=close_run))
+        runtime.active_run = {"run_id": "test-run", "workspace_id": "test-workspace"}
+        socket = SimpleNamespace(send=AsyncMock())
+        lock = asyncio.Lock()
+        operation = asyncio.create_task(runtime.respond(
+            socket, lock, "tool", "bash.execute", {"run_id": "test-run", "command": "sleep 60", "timeout": 60},
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(runtime.execute("close", "run.close", {"run_id": "test-run"}), 2)
+            await asyncio.wait_for(operation, 2)
+        finally:
+            operation.cancel()
+            await asyncio.gather(operation, return_exceptions=True)
+        self.assertIsNone(runtime.active_run)
+        self.assertEqual(decode(socket.send.call_args.args[0]), {"id": "tool", "error": "Run was cancelled"})
+
     async def test_duplicate_id_cannot_execute_twice(self):
         backend = AsyncMock()
         runtime = _Runtime(backend)

@@ -13,10 +13,11 @@ _RUN_STATUS = {
     "awaiting_approval": "等待审批",
     "paused": "已暂停",
     "completed": "已完成",
+    "segment_complete": "本阶段完成",
     "failed": "任务失败",
     "cancelled": "已取消",
 }
-_FINISHED = {"completed", "failed", "cancelled"}
+_FINISHED = {"completed", "failed", "cancelled", "segment_complete"}
 _CALL_STATUS = {
     "success": ("✓", "成功"),
     "running": ("…", "执行中"),

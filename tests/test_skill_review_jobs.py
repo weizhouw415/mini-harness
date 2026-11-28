@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import unittest
@@ -37,6 +38,26 @@ class ReviewJobsTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('content', result)
             self.assertNotIn('base_content', result)
             self.assertEqual(store.events(run['id'])[-1]['data']['status'], 'completed')
+
+    async def test_timeout_records_specific_failure_without_changing_completed_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = RunStore(root)
+            run = store.create('task', None, None)
+            store.transition(run['id'], {'queued'}, 'running')
+            store.transition(run['id'], {'running'}, 'completed', output='done', skill_review=True)
+            jobs = SkillReviewJobs(store, SimpleNamespace(complete=AsyncMock()), root / 'skills')
+            with patch.object(jobs, '_process', new=AsyncMock(side_effect=TimeoutError)):
+                task = asyncio.create_task(jobs._loop())
+                for _ in range(100):
+                    await asyncio.sleep(0.01)
+                    if store.events(run['id'])[-1]['data'].get('status') == 'failed':
+                        break
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            self.assertIn('180 秒', store.events(run['id'])[-1]['data']['reason'])
+            self.assertEqual(store.get(run['id'])['status'], 'completed')
+            self.assertEqual(store.get(run['id'])['output'], 'done')
 
     async def test_completed_review_creates_skill(self):
         with tempfile.TemporaryDirectory() as tmp:

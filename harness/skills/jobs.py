@@ -5,6 +5,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+from harness.core.llm import llm_for_provider
 from harness.skills.evolution import review_skills
 from harness.skills.profiles import skill_profiles
 from harness.skills.publication import (
@@ -63,7 +64,8 @@ class SkillReviewJobs:
                 previous = previous[index + 1:]
                 break
         trace = {**run, 'events': events, 'previous': previous[-20:]}
-        result = await asyncio.wait_for(review_skills(trace, profiles, self.llm.complete, environment=environment), timeout=180)
+        llm = llm_for_provider(self.llm, run['model_provider_id'], session_id=run['session_id'], model_id=run['model_id'])
+        result = await asyncio.wait_for(review_skills(trace, profiles, llm.complete, environment=environment), timeout=180)
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             current = db.execute("SELECT 1 FROM skill_review_jobs WHERE run_id=? AND status='running' AND result=?", (run_id, token)).fetchone()
@@ -99,10 +101,12 @@ class SkillReviewJobs:
                 with self.store.connect() as db:
                     db.execute("UPDATE skill_review_jobs SET status='queued', lease_until=NULL WHERE run_id=? AND result=?", job)
                 raise
-            except Exception:
+            except Exception as error:
                 logger.exception('Skill review failed for %s', job[0])
+                reason = ('技能复盘超过 180 秒，已停止。任务结果和交付文件不受影响。'
+                          if isinstance(error, TimeoutError) else '技能复盘失败，请查看服务日志。')
                 with self.store.connect() as db:
                     db.execute('BEGIN IMMEDIATE')
                     changed = db.execute("UPDATE skill_review_jobs SET status='failed', result=NULL, lease_until=NULL WHERE run_id=? AND result=?", job)
                     if changed.rowcount:
-                        self.store._append(db, job[0], 'skill_review', {'status': 'failed', 'reason': '技能复盘失败，请查看服务日志。'})
+                        self.store._append(db, job[0], 'skill_review', {'status': 'failed', 'reason': reason})

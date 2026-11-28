@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 from ipaddress import ip_address
 from contextlib import asynccontextmanager
@@ -19,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from harness.artifacts.files import MAX_FILE_BYTES, MAX_UPLOADS, file_name
 from harness.channels.feishu import FeishuService, FeishuSettings, MAX_TASK_LENGTH
-from harness.channels.feishu_registration import FeishuRegistration
+from harness.channels.feishu_registration import FeishuRegistration, RegistrationMode
 from harness.channels.feishu_transport import FeishuTransport
 from harness.config import CapabilityConfig, MemoryConfig, ModelConfig, Settings
 from harness.core.agent import Agent
@@ -29,6 +30,7 @@ from harness.skills.migration import migrate_skill_catalog
 from harness.storage.sqlite import Conflict, NotFound, RunStore, SessionChannel
 from harness.memory.store import MemoryStore
 from harness.memory.jobs import MemoryJobs
+from harness.power import KeepAwake
 from harness.skills.jobs import SkillReviewJobs
 
 
@@ -60,6 +62,10 @@ class CapabilityRequest(BaseModel):
     computer_use: StrictBool
 
 
+class KeepAwakeRequest(BaseModel):
+    enabled: StrictBool
+
+
 class MemorySettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: StrictBool
@@ -85,6 +91,14 @@ class ModelRequest(BaseModel):
 
 class ProviderRequest(ModelRequest):
     name: str = Field(max_length=256)
+    models: list[str] | None = Field(default=None, max_length=500)
+
+
+class ProviderProbeRequest(BaseModel):
+    base_url: str = Field(max_length=2048)
+    api_key: str | None = Field(default=None, max_length=8192)
+    provider_id: str | None = None
+    model: str = Field(default="", max_length=256)
 
 
 class ChatMessage(BaseModel):
@@ -110,6 +124,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     if settings.max_steps < 1 or settings.context_chars < 1_000 or settings.max_tool_seconds < 1:
         raise ValueError("Invalid run limits.")
     store = RunStore(settings.data_dir)
+    keep_awake = KeepAwake(settings.data_dir, local_ui=local_ui)
     model_config = ModelConfig(settings)
     capability_config = CapabilityConfig(settings)
     memory_config = MemoryConfig(settings)
@@ -165,7 +180,23 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     def decide_feishu(run_id: str, call_id: str, approved: bool):
         decide_approval(run_id, ApprovalRequest(call_id=call_id, approved=approved))
 
-    feishu = FeishuService(store, start_feishu, feishu_transport_factory, decide_feishu)
+    async def cancel_task(run_id: str):
+        store.get(run_id)
+        store.transition(run_id, {"queued", "running", "paused", "awaiting_approval"}, "cancelled")
+        task = agent.tasks.get(run_id)
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        run = store.get(run_id)
+        if run["worker_id"]:
+            try:
+                await workers.release(run["worker_id"], run_id)
+            except (WorkerUnavailable, WorkerDisconnected, WorkerCallError):
+                pass
+        return run
+
+    feishu = FeishuService(store, start_feishu, feishu_transport_factory, decide_feishu,
+                           model_config=model_config, cancel_task=cancel_task)
     feishu_registration = FeishuRegistration(feishu)
 
     @asynccontextmanager
@@ -175,8 +206,14 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         skill_jobs.start()
         feishu.start()
         try:
+            if keep_awake.enabled:
+                try:
+                    keep_awake.start()
+                except OSError:
+                    logging.getLogger(__name__).exception("Could not prevent idle system sleep")
             yield
         finally:
+            keep_awake.stop()
             await feishu_registration.stop()
             await feishu.stop()
             await skill_jobs.stop()
@@ -272,7 +309,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     def providers_status():
         return JSONResponse({
             "providers": [{"id": p["id"], "name": p["name"], "model": p["model"],
-                           "base_url": p["base_url"], "has_api_key": bool(p["api_key"])}
+                           "base_url": p["base_url"], "models": p["models"], "has_api_key": bool(p["api_key"])}
                           for p in model_config.providers],
             "active_provider_id": model_config.active_provider_id,
             "configured": bool(model_config.values["model"]),
@@ -295,8 +332,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         return JSONResponse(feishu.status(), headers={"Cache-Control": "no-store"})
 
     @app.post("/v1/settings/feishu/registration", dependencies=control, status_code=202)
-    async def start_feishu_registration():
-        return JSONResponse(feishu_registration.start(), status_code=202, headers={"Cache-Control": "no-store"})
+    async def start_feishu_registration(mode: RegistrationMode = "create"):
+        return JSONResponse(feishu_registration.start(mode), status_code=202, headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/settings/feishu/registration/{registration_id}", dependencies=control)
     async def read_feishu_registration(registration_id: str):
@@ -362,6 +399,26 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         capability_config.save(config.model_dump(by_alias=True))
         return JSONResponse(capability_config.values, headers={"Cache-Control": "no-store"})
 
+    def power_status():
+        return JSONResponse({"supported": keep_awake.supported, "enabled": keep_awake.enabled,
+                             "active": keep_awake.active}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/ui/power", include_in_schema=False)
+    async def read_power(request: Request):
+        require_local_model_access(request)
+        return power_status()
+
+    @app.put("/ui/power", include_in_schema=False)
+    async def write_power(request: Request, config: KeepAwakeRequest):
+        require_local_model_access(request)
+        if not keep_awake.supported:
+            raise HTTPException(409, "当前服务不支持阻止系统睡眠。")
+        try:
+            keep_awake.save(config.enabled)
+        except OSError:
+            raise HTTPException(500, "无法应用后台运行设置。") from None
+        return power_status()
+
     def validate_model(config: ModelRequest):
         model, base_url = config.model.strip(), config.base_url.strip().rstrip("/")
         try:
@@ -381,7 +438,11 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         if not name:
             raise HTTPException(422, "Enter a provider name.")
         model, base_url = validate_model(config)
-        return name, model, base_url
+        models = config.models if config.models is not None else [model]
+        models = list(dict.fromkeys(item.strip() for item in models))
+        if any(not item or len(item) > 256 or any(ord(c) < 32 for c in item) for item in models) or model not in models:
+            raise HTTPException(422, "Models must be nonempty IDs and include the selected model.")
+        return name, model, base_url, models
 
     def require_provider(provider_id: str):
         if model_config.provider(provider_id) is None:
@@ -399,6 +460,52 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         model_config.save(model, base_url, config.api_key)
         return model_status()
 
+    async def probe_provider(request: Request, config: ProviderProbeRequest, *, list_models: bool):
+        require_local_model_access(request)
+        model, base_url = validate_model(ModelRequest(model=config.model or "probe", base_url=config.base_url, api_key=config.api_key))
+        previous = model_config.provider(config.provider_id) if config.provider_id else None
+        key = config.api_key
+        if key is None:
+            key = previous["api_key"] if previous and previous["base_url"] == base_url else ""
+        headers = {"Authorization": "Bearer " + key} if key else {}
+        try:
+            async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+                if list_models:
+                    response = await client.get(base_url + "/models", headers=headers)
+                else:
+                    if not config.model.strip():
+                        raise HTTPException(422, "Enter a model ID to test.")
+                    response = await client.post(base_url + "/chat/completions", headers=headers, json={
+                        "model": model, "messages": [{"role": "user", "content": "Reply OK."}],
+                        "max_tokens": 8, "stream": False,
+                    })
+                if not response.is_success:
+                    raise HTTPException(502, f"Model service returned HTTP {response.status_code}.")
+                body = response.json()
+                if list_models:
+                    data = body.get("data") if isinstance(body, dict) else None
+                    if not isinstance(data, list):
+                        raise ValueError("Invalid models response")
+                    ids = list(dict.fromkeys(item["id"] for item in data if isinstance(item, dict)
+                                             and isinstance(item.get("id"), str) and 0 < len(item["id"]) <= 256
+                                             and not any(ord(c) < 32 for c in item["id"])))
+                    return {"models": ids[:500]}
+                if not isinstance(body, dict) or not isinstance(body.get("choices"), list) or not body["choices"]:
+                    raise ValueError("Invalid completion response")
+                return {"ok": True}
+        except httpx.HTTPError as error:
+            raise HTTPException(502, f"Model service connection failed ({type(error).__name__}).") from None
+        except (ValueError, TypeError):
+            raise HTTPException(502, "Model service returned an invalid response.") from None
+
+    @app.post("/ui/providers/models", include_in_schema=False)
+    async def discover_models(request: Request, config: ProviderProbeRequest):
+        return await probe_provider(request, config, list_models=True)
+
+    @app.post("/ui/providers/test", include_in_schema=False)
+    async def test_provider(request: Request, config: ProviderProbeRequest):
+        return await probe_provider(request, config, list_models=False)
+
     @app.get("/ui/providers", include_in_schema=False)
     async def read_providers(request: Request):
         require_local_model_access(request)
@@ -407,8 +514,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     @app.post("/ui/providers", status_code=201, include_in_schema=False)
     async def create_provider(request: Request, config: ProviderRequest):
         require_local_model_access(request)
-        name, model, base_url = validate_provider(config)
-        model_config.create(name, model, base_url, config.api_key)
+        name, model, base_url, models = validate_provider(config)
+        model_config.create(name, model, base_url, config.api_key, models)
         response = providers_status()
         response.status_code = 201
         return response
@@ -417,8 +524,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     async def update_provider(request: Request, provider_id: str, config: ProviderRequest):
         require_local_model_access(request)
         require_provider(provider_id)
-        name, model, base_url = validate_provider(config)
-        model_config.update(provider_id, name, model, base_url, config.api_key)
+        name, model, base_url, models = validate_provider(config)
+        model_config.update(provider_id, name, model, base_url, config.api_key, models)
         return providers_status()
 
     @app.put("/ui/providers/{provider_id}/activate", include_in_schema=False)
@@ -542,18 +649,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
 
     @app.post("/v1/runs/{run_id}/cancel", dependencies=control)
     async def cancel_run(run_id: str):
-        run = store.get(run_id)
-        store.transition(run_id, {"queued", "running", "paused", "awaiting_approval"}, "cancelled")
-        task = agent.tasks.get(run_id)
-        if task and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        if run["worker_id"]:
-            try:
-                await workers.release(run["worker_id"], run_id)
-            except (WorkerUnavailable, WorkerDisconnected, WorkerCallError):
-                pass
-        return store.get(run_id)
+        return await cancel_task(run_id)
 
     @app.post("/v1/chat/completions", dependencies=protected)
     async def chat(request: ChatRequest):

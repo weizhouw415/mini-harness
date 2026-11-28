@@ -64,6 +64,7 @@ class _Runtime:
         self.active_run: dict[str, str] | None = None
         self.call_ids: set[str] = set()
         self.pending: set[asyncio.Task[None]] = set()
+        self.operations: dict[asyncio.Task, str] = {}
 
     async def _run_metadata(self) -> dict:
         configured = os.getenv("MINI_WORKER_SKILLS_DIR")
@@ -92,6 +93,11 @@ class _Runtime:
         run_id = params.get("run_id")
         if not is_identifier(run_id):
             raise ValueError("Invalid run ID")
+        if method == "run.close" and self.active_run and self.active_run["run_id"] == run_id:
+            # Interrupt the backend call before waiting on the lock held by that call.
+            for operation, owner in self.operations.items():
+                if owner == run_id:
+                    operation.cancel()
         async with self.lock:
             if method in {"run.open", "run.resume"}:
                 workspace_id = params.get("workspace_id")
@@ -180,7 +186,19 @@ class _Runtime:
         image = None
         payloads = []
         try:
-            result = dict(await self.execute(call_id, method, params))
+            if method in {"bash.execute", "computer.execute", "computer.cli"}:
+                operation = asyncio.create_task(self.execute(call_id, method, params))
+                self.operations[operation] = params.get("run_id")
+                try:
+                    result = dict(await operation)
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    raise ValueError("Run was cancelled") from None
+                finally:
+                    self.operations.pop(operation, None)
+            else:
+                result = dict(await self.execute(call_id, method, params))
             image = result.pop("image", None)
             if image is not None:
                 if (

@@ -11,7 +11,7 @@ from harness.artifacts.preview import preview
 from harness.config import Settings
 from harness.core.approval import ApprovalDecision, decide_approval
 from harness.core.context import DEFAULT_BASH_TIMEOUT, build_messages, build_tools
-from harness.core.llm import LLM, ModelError, TransientModelError
+from harness.core.llm import LLM, ModelError, TransientModelError, llm_for_provider
 from harness.core.multimodal import artifact_block, persist_content
 from harness.execution.computer_cli import COMPUTER_HELP, parse_computer_command
 from harness.execution.router import WorkerCallError, WorkerDisconnected, WorkerManager, WorkerUnavailable
@@ -101,6 +101,7 @@ class Agent:
 
     async def _loop(self, run: dict, capabilities: dict, skill_profiles=(), skill_directory=""):
         run_id = run["id"]
+        llm = llm_for_provider(self.llm, run["model_provider_id"], session_id=run["session_id"], model_id=run["model_id"])
         snapshots = [event["data"] for event in self.store.events(run_id, include_deltas=False)
                      if event["type"] == "capability_snapshot"]
         enabled = snapshots[0] if snapshots else (dict(self.capability_config.values) if self.capability_config
@@ -133,7 +134,7 @@ class Agent:
             memories = []
             checkpoint = None
             if self.memory_store and self.memory_config and self.memory_config.values["enabled"]:
-                checkpoint = await working_checkpoint(run, events, self.settings.context_chars, self.llm, self.store)
+                checkpoint = await working_checkpoint(run, events, self.settings.context_chars, llm, self.store)
                 personal = self.memory_config.values["personal"]
                 if memory_ids is None:
                     snapshot = next((event["data"] for event in events if event["type"] == "memory_snapshot"), None)
@@ -168,14 +169,16 @@ class Agent:
                                       cli_capabilities=enabled, memories=memories,
                                       memory_enabled=bool(self.memory_config and self.memory_config.values["enabled"]),
                                       working_checkpoint=checkpoint, skill_directory=skill_directory)
-            await self._complete_turn(run_id, messages, enabled)
+            await self._complete_turn(run_id, messages, enabled, llm=llm)
 
-    async def _complete_turn(self, run_id: str, messages: list[dict], cli_capabilities: dict | None = None):
+    async def _complete_turn(self, run_id: str, messages: list[dict], cli_capabilities: dict | None = None, *,
+                             llm: LLM | None = None):
         tools = build_tools(cli_capabilities)
-        stream_complete = getattr(self.llm, "stream_complete", None)
+        llm = self.llm if llm is None else llm
+        stream_complete = getattr(llm, "stream_complete", None)
         generation = {}
         if stream_complete is None:
-            reply = await self.llm.complete(messages, tools)
+            reply = await llm.complete(messages, tools)
         else:
             for attempt in range(3):
                 generation = {"generation_id": uuid4().hex}
