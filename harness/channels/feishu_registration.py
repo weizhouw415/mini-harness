@@ -11,7 +11,7 @@ from harness.channels.feishu import FeishuService, FeishuSettings
 from harness.storage.sqlite import Conflict, NotFound
 
 
-UPLOAD_SCOPE = "im:resource:upload"
+ATTACHMENT_SCOPES = ("im:message:readonly", "im:resource")
 RegistrationMode = Literal["create", "upload"]
 
 
@@ -76,7 +76,7 @@ class FeishuRegistration:
             async with asyncio.timeout(3660):
                 if mode == "upload":
                     options = {"app_id": previous.app_id, "addons": {
-                        "preset": False, "scopes": {"tenant": [UPLOAD_SCOPE]},
+                        "preset": False, "scopes": {"tenant": list(ATTACHMENT_SCOPES)},
                     }}
                 else:
                     options = {
@@ -85,7 +85,7 @@ class FeishuRegistration:
                         "addons": {
                             "preset": False,
                             "scopes": {"tenant": ["im:message.p2p_msg:readonly", "im:message:send_as_bot",
-                                                  "im:message.reactions:write_only", UPLOAD_SCOPE]},
+                                                  "im:message.reactions:write_only", *ATTACHMENT_SCOPES]},
                             "events": {"items": {"tenant": ["im.message.receive_v1"]}},
                             "callbacks": {"items": ["card.action.trigger"]},
                         },
@@ -101,7 +101,7 @@ class FeishuRegistration:
                 raise UnsupportedTenant
             if mode == "upload":
                 if result.get("client_id") != previous.app_id:
-                    raise Conflict("扫码应用与当前机器人不一致。请打开飞书开放平台，为原机器人开通上传文件权限。")
+                    raise Conflict("扫码应用与当前机器人不一致。请打开飞书开放平台，为原机器人开通附件收发权限。")
                 self._finish("saving")
                 await self.service.refresh_connection(expected=previous)
                 self._finish("completed", config=self.service.status())
@@ -122,7 +122,7 @@ class FeishuRegistration:
         except Conflict as error:
             self._finish("error", error=str(error))
         except Exception:
-            error = ("补授权失败。请使用有应用管理权限的飞书账号扫码，或在开放平台手动开通上传文件权限。"
+            error = ("补授权失败。请使用有应用管理权限的飞书账号扫码，或在开放平台手动开通附件收发权限。"
                      if mode == "upload" else "飞书扫码配置失败，请重新生成二维码或使用手动配置。")
             self._finish("error", error=error)
 

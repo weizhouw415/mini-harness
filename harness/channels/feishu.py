@@ -7,6 +7,7 @@ import re
 import tempfile
 from collections.abc import Callable
 from hashlib import sha256
+from mimetypes import guess_extension
 from pathlib import Path
 from sqlite3 import Connection
 from time import time
@@ -15,8 +16,11 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool, StringConstraints, model_validator
 
+from harness.artifacts.files import MAX_FILE_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOADS, file_name
 from harness.channels.feishu_progress import progress_card
-from harness.channels.feishu_transport import FeishuCardUnavailable, FeishuReplyUnavailable, FeishuTransportError
+from harness.channels.feishu_transport import (
+    RESOURCE_KEY, FeishuCardUnavailable, FeishuReplyUnavailable, FeishuTransportError,
+)
 from harness.config import ModelConfig
 from harness.storage.sqlite import Conflict, NotFound, RunStore
 
@@ -120,6 +124,74 @@ class FeishuSettings(BaseModel):
         return data
 
 
+def _attachment(kind: str, content: dict) -> dict:
+    key = content.get("image_key" if kind == "image" else "file_key")
+    if not isinstance(key, str) or not RESOURCE_KEY.fullmatch(key):
+        raise ValueError("飞书附件缺少有效的资源标识，请重新发送。")
+    name = content.get("file_name")
+    return {"kind": kind, "key": key, "name": name if isinstance(name, str) else ""}
+
+
+def _message_task(kind: str, content: dict) -> tuple[str, list[dict]]:
+    if kind == "text":
+        text = content.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip(), []
+    elif kind in {"image", "file", "audio", "media"}:
+        return "", [_attachment(kind, content)]
+    elif kind == "post":
+        if "content" not in content:
+            # Received posts are usually already localized. Also handle a locale wrapper.
+            content = next((item for item in content.values()
+                            if isinstance(item, dict) and isinstance(item.get("content"), list)), {})
+        title = content.get("title")
+        lines = [title] if isinstance(title, str) and title.strip() else []
+        resources = {}
+        rows = content.get("content")
+        for row in rows if isinstance(rows, list) else []:
+            parts = []
+            for element in row if isinstance(row, list) else []:
+                if not isinstance(element, dict):
+                    continue
+                tag = element.get("tag")
+                if tag in ("img", "media", "file", "audio"):
+                    resource = _attachment("image" if tag == "img" else tag, element)
+                    resources.setdefault((resource["kind"], resource["key"]), resource)
+                else:
+                    text = element.get("text", element.get("href") if tag == "a" else None)
+                    if isinstance(text, str):
+                        parts.append(text)
+                    href = element.get("href")
+                    if tag == "a" and isinstance(href, str) and isinstance(text, str) and text != href:
+                        parts.append(f" ({href})")
+            lines.append("".join(parts))
+        if len(resources) > MAX_UPLOADS:
+            raise ValueError("每条消息最多可附带 8 个文件，请拆分后重发。")
+        task = "\n".join(lines).strip()
+        if task or resources:
+            return task, list(resources.values())
+    if kind == "sticker":
+        raise ValueError("收到表情包。飞书暂未提供表情包下载，请以图片形式发送。")
+    raise ValueError("收到消息，但无法读取这种消息的内容。请以文字、图片或文件形式重新发送。")
+
+
+def _attachment_name(resource: dict, reported_name: str, mime: str) -> str:
+    kind = resource["kind"]
+    for name in (resource["name"], reported_name):
+        try:
+            if not name.lower().startswith(".upload-"):
+                name = file_name(name)
+                if kind == "file" or Path(name).suffix:
+                    return name
+        except ValueError:
+            continue
+    extension = {"image/jpeg": ".jpg", "audio/opus": ".opus"}.get(mime)
+    if not extension and mime != "application/octet-stream":
+        extension = guess_extension(mime)
+    default = {"image": ".png", "audio": ".opus", "media": ".mp4", "file": ".bin"}
+    return kind + (extension or default[kind])
+
+
 class FeishuInbox:
     def __init__(self, store: RunStore):
         self.store = store
@@ -154,6 +226,7 @@ class FeishuInbox:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(feishu_inbox)")}
             for name, definition in (("reaction_id", "TEXT"), ("progress_message_id", "TEXT"),
                                      ("command_reply", "TEXT"), ("cancel_run_id", "TEXT"),
+                                     ("attachments", "TEXT"),
                                      ("timeline_seq", "INTEGER NOT NULL DEFAULT 0"),
                                      ("progress_start", "INTEGER NOT NULL DEFAULT 0"),
                                      ("progress_seq", "INTEGER NOT NULL DEFAULT 0"),
@@ -161,12 +234,12 @@ class FeishuInbox:
                 if name not in columns:
                     db.execute(f"ALTER TABLE feishu_inbox ADD COLUMN {name} {definition}")
 
-    def enqueue(self, app_id: str, message_id: str, sender: str, task: str):
+    def enqueue(self, app_id: str, message_id: str, sender: str, task: str, attachments: list[dict] | None = None):
         with self.store.connect() as db:
             db.execute("""
-                INSERT INTO feishu_inbox(run_id, app_id, message_id, sender, task) VALUES (?, ?, ?, ?, ?)
+                INSERT INTO feishu_inbox(run_id, app_id, message_id, sender, task, attachments) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(app_id, message_id) DO NOTHING
-            """, (uuid4().hex, app_id, message_id, sender, task))
+            """, (uuid4().hex, app_id, message_id, sender, task, json.dumps(attachments) if attachments else None))
 
     def enqueue_command(self, app_id: str, message_id: str, sender: str,
                         respond: Callable[[Connection], str], *, stop: bool = False):
@@ -178,7 +251,7 @@ class FeishuInbox:
             target = self.unfinished_task(db, app_id, sender) if stop else None
             cancel_run_id = target["run_id"] if target and target["started"] else None
             if target and not target["started"]:
-                db.execute("UPDATE feishu_inbox SET finished = 1, task = '' WHERE run_id = ?", (target["run_id"],))
+                db.execute("UPDATE feishu_inbox SET finished = 1, task = '', attachments = NULL WHERE run_id = ?", (target["run_id"],))
             reply = ("已取消等待执行的任务。" if target else "当前没有可取消的任务。") if stop else respond(db)
             db.execute("""
                 INSERT INTO feishu_inbox(run_id, app_id, message_id, sender, task, reaction_id, command_reply,
@@ -335,9 +408,11 @@ class FeishuInbox:
         with self.store.connect() as db:
             db.execute("""
                 UPDATE feishu_inbox
-                SET reply_key = ?, reply_parts = ?, finished = ?, task = CASE WHEN ? THEN '' ELSE task END
+                SET reply_key = ?, reply_parts = ?, finished = ?,
+                    task = CASE WHEN ? THEN '' ELSE task END,
+                    attachments = CASE WHEN ? THEN NULL ELSE attachments END
                 WHERE run_id = ?
-            """, (key, parts, finished, finished, run_id))
+            """, (key, parts, finished, finished, finished, run_id))
 
 
 class FeishuService:
@@ -525,8 +600,16 @@ class FeishuService:
             approval_replies.add(reply)
             reply.add_done_callback(approval_replies.discard)
 
-        async def receive(message_id: str, sender: str, text: str):
-            if self.config is config and sender in allowed and message_id and (task := text.strip()):
+        async def receive(message_id: str, sender: str, kind: str, content: dict):
+            if self.config is not config or sender not in allowed:
+                return
+            try:
+                task, attachments = _message_task(kind, content)
+            except ValueError as error:
+                reply = str(error)
+                self.inbox.enqueue_command(config.app_id, message_id, sender, lambda _: reply)
+                return
+            if kind == "text":
                 if re.fullmatch(r"/(?:approval\s+manual|approve-session(?:\s+.*)?)", task, flags=re.IGNORECASE):
                     acknowledge(message_id, {"toast": {"content": "飞书使用自动审批，高风险操作需要逐次确认。"}})
                     return
@@ -548,8 +631,8 @@ class FeishuService:
                                                lambda db: self._slash_reply(db, config.app_id, sender, name, argument),
                                                stop=name == "stop" and not argument)
                     return
-                self.inbox.enqueue(config.app_id, message_id, sender, task[:MAX_TASK_LENGTH + 1])
-                reaction_wake.set()
+            self.inbox.enqueue(config.app_id, message_id, sender, task[:MAX_TASK_LENGTH + 1], attachments)
+            reaction_wake.set()
 
         def set_connected(connected: bool):
             nonlocal retry_delay
@@ -669,14 +752,7 @@ class FeishuService:
         except NotFound:
             if not self.inbox.is_pending(run_id):
                 return
-            try:
-                # The inbox assigns the Run ID before submission so a restart can recover
-                # an accepted Run without starting another for the same Feishu message.
-                session_id = self.inbox.session_for(item["app_id"], item["sender"])
-                self.start_run(item["task"], session_id, run_id)
-            except Conflict:
-                # A prior run in this session may still be active.
-                pass
+            await self._start_message(item, transport)
             return
 
         status = run["status"]
@@ -695,6 +771,39 @@ class FeishuService:
             text = {"completed": run["output"] or "任务已完成。", "failed": "任务失败，详情可在 Mini Harness 网页查看。",
                     "cancelled": "任务已取消。"}[status]
             await self._reply(item, transport, status, text, finished=True, markdown=status == "completed")
+
+    async def _start_message(self, item: dict, transport):
+        run_id = item["run_id"]
+        files = []
+        remaining = MAX_UPLOAD_BYTES
+        try:
+            for resource in json.loads(item["attachments"] or "[]"):
+                kind = "image" if resource["kind"] == "image" else "file"
+                content, reported_name, mime = await transport.download_resource(
+                    item["message_id"], resource["key"], kind, limit=min(MAX_FILE_BYTES, remaining),
+                )
+                files.append((_attachment_name(resource, reported_name, mime), content))
+                remaining -= len(content)
+                if not self.inbox.is_pending(run_id):
+                    return
+        except FeishuTransportError as error:
+            if self.inbox.is_pending(run_id):
+                await self._reply(item, transport, "attachment-error", str(error), finished=True)
+            return
+
+        upload_ids = []
+        try:
+            session_id = self.inbox.session_for(item["app_id"], item["sender"])
+            for name, content in files:
+                upload_ids.append(self.store.add_upload(name, content)["id"])
+            # Reuse the inbox ID so a restart recovers a submitted run.
+            self.start_run(item["task"], session_id, run_id, upload_ids=upload_ids)
+        except Conflict:
+            # A prior run in this session may still be active.
+            pass
+        finally:
+            if upload_ids:
+                self.store.discard_unattached_uploads(upload_ids)
 
     async def _timeline(self, item: dict, transport, status: str, *, flush: bool):
         events = self.inbox.progress_events(item["run_id"], item["progress_start"],

@@ -11,9 +11,10 @@ import httpx
 
 from harness.api.server import create_app
 from harness.channels.feishu import approval_code
-from harness.channels.feishu_transport import FeishuCardUnavailable, FeishuReplyUnavailable
+from harness.channels.feishu_transport import FeishuCardUnavailable, FeishuReplyUnavailable, FeishuTransportError
 from harness.config import ModelConfig, Settings
 from tests.harness_support import eventually, tool_call
+from tests.test_artifact_workflow import image_bytes
 from tests.test_approvals import API_TOKEN, ApprovalWorker
 
 
@@ -36,7 +37,7 @@ class FakeFeishuTransport:
         self.stopped = False
 
     async def run(self, receive, set_connected, *, on_action):
-        self.receive = receive
+        self.receive_message = receive
         self.on_action = on_action
         self.typing = set()
         self.cards = []
@@ -45,6 +46,9 @@ class FakeFeishuTransport:
             await asyncio.Future()
         finally:
             self.stopped = True
+
+    async def receive(self, message_id, sender, text):
+        await self.receive_message(message_id, sender, "text", {"text": text})
 
     async def reply(self, message_id, text, uuid, *, card=None):
         if message_id in self.recalled:
@@ -157,6 +161,88 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             timeout=8,
         )
 
+    async def test_attachment_only_and_rich_text_use_the_web_upload_workflow(self):
+        self.worker = BrowserWorker()
+        original_acquire = self.worker.acquire
+        staged, prompts = {}, []
+
+        async def acquire(*args, **kwargs):
+            connection = await original_acquire(*args, **kwargs)
+            connection.capabilities["artifact_workspace"] = True
+            return connection
+
+        async def stage_artifact(worker_id, run_id, path, content):
+            staged[path.rsplit("/", 1)[-1]] = content
+
+        async def complete(messages, tools):
+            prompts.append(messages[-1]["content"])
+            return {"role": "assistant", "content": "已读取附件"}
+
+        self.worker.acquire = acquire
+        self.worker.stage_artifact = stage_artifact
+        self.model.complete = complete
+        picture = image_bytes()
+        resources = {
+            "img_test": (picture, "", "image/png"),
+            "file_test": (b"notes from Feishu", "", "text/plain"),
+            "audio_test": (b"voice bytes", "", "audio/opus"),
+            "video_test": (b"video bytes", "", "video/mp4"),
+        }
+        downloads = []
+
+        async def download(message_id, key, kind, *, limit):
+            downloads.append((message_id, key, kind, limit))
+            return resources[key]
+
+        app = self.app()
+        async with app.router.lifespan_context(app), self.client(app) as client:
+            (await client.put(SETTINGS_URL, json=CONFIG)).raise_for_status()
+            await self.connected(client)
+            transport = self.transports[-1]
+            transport.download_resource = download
+            await transport.receive_message("om_unlisted", "ou_unlisted", "image", {"image_key": "img_test"})
+            await transport.receive_message("om_picture", ALLOWED[0], "image", {"image_key": "img_test"})
+            await transport.receive_message("om_picture", ALLOWED[0], "image", {"image_key": "img_test"})
+            self.assertEqual(await self.reply_to(transport, "om_picture"), "已读取附件")
+            await transport.receive_message("om_post", ALLOWED[0], "post", {"zh_cn": {"title": "请检查",
+                "content": [[{"tag": "text", "text": "附件"},
+                             {"tag": "file", "file_key": "file_test", "file_name": "说明.txt"},
+                             {"tag": "audio", "file_key": "audio_test"},
+                             {"tag": "media", "file_key": "video_test"}],
+                            [{"tag": "img", "image_key": "img_test"}, {"tag": "img", "image_key": "img_test"}]],
+            }})
+            self.assertEqual(await self.reply_to(transport, "om_post"), "已读取附件")
+        self.assertEqual([(mid, key, kind) for mid, key, kind, _ in downloads], [
+            ("om_picture", "img_test", "image"), ("om_post", "file_test", "file"),
+            ("om_post", "audio_test", "file"), ("om_post", "video_test", "file"),
+            ("om_post", "img_test", "image"),
+        ])
+        self.assertEqual(staged, {"image.png": picture, "说明.txt": b"notes from Feishu",
+                                 "audio.opus": b"voice bytes", "media.mp4": b"video bytes"})
+        self.assertTrue(any(block.get("type") == "image_url" for block in prompts[0]))
+        self.assertIn("请查看我上传的附件。", str(prompts[0]))
+        self.assertIn("请检查", str(prompts[1]))
+        self.assertIn("notes from Feishu", str(prompts[1]))
+
+    async def test_unsupported_and_failed_attachments_get_a_reply(self):
+        app = self.app()
+        async with app.router.lifespan_context(app), self.client(app) as client:
+            (await client.put(SETTINGS_URL, json=CONFIG)).raise_for_status()
+            await self.connected(client)
+            transport = self.transports[-1]
+
+            async def download(*args, **kwargs):
+                raise FeishuTransportError("请开通资源权限")
+
+            transport.download_resource = download
+            await transport.receive_message("om_sticker", ALLOWED[0], "sticker", {})
+            await transport.receive_message("om_invalid", ALLOWED[0], "image", {"image_key": "../secret"})
+            await transport.receive_message("om_file", ALLOWED[0], "file", {"file_key": "file_test"})
+            self.assertIn("表情包", await self.reply_to(transport, "om_sticker"))
+            self.assertIn("资源标识", await self.reply_to(transport, "om_invalid"))
+            self.assertIn("资源权限", await self.reply_to(transport, "om_file"))
+            self.assertEqual(self.model.prompts, {})
+
     async def test_new_resets_context_and_deduplicates_after_restart(self):
         app = self.app()
         async with app.router.lifespan_context(app), self.client(app) as client:
@@ -251,7 +337,8 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
 
         async def register(**options):
             self.assertEqual(options["addons"]["callbacks"]["items"], ["card.action.trigger"])
-            self.assertIn("im:resource:upload", options["addons"]["scopes"]["tenant"])
+            self.assertIn("im:resource", options["addons"]["scopes"]["tenant"])
+            self.assertIn("im:message:readonly", options["addons"]["scopes"]["tenant"])
             options["on_qr_code"]({"url": verification_url, "expire_in": 3600})
             await confirmed.wait()
             return {"client_id": "cli_scanned", "client_secret": APP_SECRET, "user_info": {"open_id": "ou_scanner"}}
@@ -288,7 +375,7 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(options["app_id"], CONFIG["app_id"])
             self.assertNotIn("create_only", options)
             self.assertEqual(options["addons"], {
-                "preset": False, "scopes": {"tenant": ["im:resource:upload"]},
+                "preset": False, "scopes": {"tenant": ["im:message:readonly", "im:resource"]},
             })
             return {"client_id": CONFIG["app_id"], "client_secret": "unused-returned-secret",
                     "user_info": {"open_id": "ou_manager"}}

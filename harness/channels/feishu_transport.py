@@ -6,6 +6,7 @@ import logging
 import re
 from base64 import b64encode
 from collections.abc import Awaitable, Callable
+from email.message import Message
 from pathlib import Path
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
@@ -20,6 +21,7 @@ socket_log = log.getChild("websocket")
 socket_log.setLevel(logging.CRITICAL)  # Debug frames and the signed upgrade URL are private.
 FEISHU_URL = "https://open.feishu.cn"
 MAX_EVENT_BYTES = 1024 * 1024
+RESOURCE_KEY = re.compile(r"[A-Za-z0-9_-]{1,256}")
 MESSAGE_ID = re.compile(r"om_[a-zA-Z0-9_-]{1,128}")
 OPEN_ID = re.compile(r"ou_[a-zA-Z0-9_-]{1,128}")
 
@@ -45,24 +47,24 @@ def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _direct_text(payload: bytes, app_id: str) -> tuple[str, str, str] | None:
+def _direct_message(payload: bytes, app_id: str) -> tuple[str, str, str, dict] | None:
     data = _object(json.loads(payload))
     header, event = _object(data.get("header")), _object(data.get("event"))
     if header.get("event_type") != "im.message.receive_v1" or header.get("app_id") != app_id:
         return None
     sender, message = _object(event.get("sender")), _object(event.get("message"))
-    if (sender.get("sender_type") != "user" or message.get("chat_type") != "p2p"
-            or message.get("message_type") != "text"):
+    if sender.get("sender_type") != "user" or message.get("chat_type") != "p2p":
         return None
     message_id, open_id = message.get("message_id"), _object(sender.get("sender_id")).get("open_id")
     if (not isinstance(message_id, str) or not MESSAGE_ID.fullmatch(message_id)
             or not isinstance(open_id, str) or not OPEN_ID.fullmatch(open_id)):
         return None
-    raw = message.get("content")
-    text = _object(json.loads(raw)).get("text") if isinstance(raw, str) else None
-    if isinstance(text, str) and text.strip():
-        return message_id, open_id, text
-    return None
+    kind, raw = message.get("message_type"), message.get("content")
+    try:
+        content = _object(json.loads(raw)) if isinstance(raw, str) else {}
+    except ValueError:
+        content = {}
+    return message_id, open_id, kind if isinstance(kind, str) else "", content
 
 
 def _ping_interval(config: object) -> int:
@@ -95,7 +97,7 @@ class FeishuTransport:
             raise FeishuTransportError(f"{operation}失败（飞书错误码 {code}）。", code=code, scopes=scopes)
         return payload
 
-    async def run(self, receive: Callable[[str, str, str], Awaitable[None]],
+    async def run(self, receive: Callable[[str, str, str, dict], Awaitable[None]],
                   set_connected: Callable[[bool], None], *, on_action=None) -> None:
         # Reuse the SDK's wire format. Its client owns a blocking event loop and
         # the high-level async channel acknowledges messages before dispatch.
@@ -162,7 +164,7 @@ class FeishuTransport:
             payload = self._event_payload(frame.payload, headers, fragments, started)
             if payload is None:
                 return
-            message = _direct_text(payload, self.app_id)
+            message = _direct_message(payload, self.app_id)
             if message is not None:
                 await receive(*message)
             elif on_action:
@@ -205,21 +207,58 @@ class FeishuTransport:
         del fragments[frame_id]
         return b"".join(part for part in parts if part is not None)
 
+    async def _auth_headers(self, http: httpx.AsyncClient) -> dict[str, str]:
+        async with self._token_lock:
+            if monotonic() >= self._token_expiry:
+                result = await self._post(http, "/open-apis/auth/v3/tenant_access_token/internal",
+                                          "获取飞书应用访问令牌",
+                                          json={"app_id": self.app_id, "app_secret": self._app_secret})
+                token, expire = result.get("tenant_access_token"), result.get("expire")
+                if not isinstance(token, str) or not token or type(expire) is not int or expire <= 0:
+                    raise FeishuTransportError("飞书返回了无效的应用访问令牌。")
+                self._tenant_token = token
+                self._token_expiry = monotonic() + max(0, expire - 60)
+            return {"Authorization": f"Bearer {self._tenant_token}"}
+
     async def _authenticated_request(self, path: str, operation: str, *, timeout=10, **kwargs) -> dict:
         async with httpx.AsyncClient(base_url=FEISHU_URL, timeout=timeout) as http:
-            async with self._token_lock:
-                if monotonic() >= self._token_expiry:
-                    result = await self._post(http, "/open-apis/auth/v3/tenant_access_token/internal",
-                                              "获取飞书应用访问令牌",
-                                              json={"app_id": self.app_id, "app_secret": self._app_secret})
-                    token, expire = result.get("tenant_access_token"), result.get("expire")
-                    if not isinstance(token, str) or not token or type(expire) is not int or expire <= 0:
-                        raise FeishuTransportError("飞书返回了无效的应用访问令牌。")
-                    self._tenant_token = token
-                    self._token_expiry = monotonic() + max(0, expire - 60)
-                token = self._tenant_token
-            return await self._post(http, path, operation,
-                                    headers={"Authorization": f"Bearer {token}"}, **kwargs)
+            return await self._post(http, path, operation, headers=await self._auth_headers(http), **kwargs)
+
+    async def download_resource(self, message_id: str, key: str, kind: str, *, limit: int) -> tuple[bytes, str, str]:
+        if not MESSAGE_ID.fullmatch(message_id) or not RESOURCE_KEY.fullmatch(key) or kind not in {"image", "file"}:
+            raise FeishuTransportError("飞书附件标识无效。")
+        path = f"/open-apis/im/v1/messages/{message_id}/resources/{key}"
+        try:
+            async with asyncio.timeout(60), httpx.AsyncClient(base_url=FEISHU_URL, timeout=15) as http:
+                headers = await self._auth_headers(http)
+                async with http.stream("GET", path, params={"type": kind}, headers=headers) as response:
+                    mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+                    content = bytearray()
+                    is_error = not response.is_success
+                    max_bytes = min(limit, 64 * 1024) if is_error else limit
+                    async for chunk in response.aiter_bytes():
+                        if len(content) + len(chunk) > max_bytes:
+                            if is_error:
+                                break
+                            raise FeishuTransportError("附件超过单个 20 MiB 或合计 40 MiB 的限制。")
+                        content.extend(chunk)
+                    if is_error:
+                        code = response.status_code
+                        try:
+                            reported = _object(json.loads(content)).get("code")
+                            if type(reported) is int and reported:
+                                code = reported
+                        except ValueError:
+                            pass
+                        if response.status_code in {401, 403} or code in {99991672, 99991679}:
+                            raise FeishuTransportError("无法读取飞书附件，请为机器人开通并发布消息读取和资源权限（im:message:readonly、im:resource）。",
+                                                       code=code)
+                        raise FeishuTransportError(f"下载飞书附件失败（飞书错误码 {code}）。", code=code)
+                    disposition = Message()
+                    disposition["Content-Disposition"] = response.headers.get("content-disposition", "")
+                    return bytes(content), disposition.get_filename() or "", mime
+        except (httpx.RequestError, TimeoutError):
+            raise FeishuTransportError("下载飞书附件超时或连接中断，请重发附件。") from None
 
     async def _message_request(self, message_id: str, operation: str, *, suffix: str = "", **kwargs) -> dict:
         if not MESSAGE_ID.fullmatch(message_id):

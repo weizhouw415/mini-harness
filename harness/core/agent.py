@@ -11,7 +11,7 @@ from harness.artifacts.preview import preview
 from harness.config import Settings
 from harness.core.approval import ApprovalDecision, decide_approval
 from harness.core.context import DEFAULT_BASH_TIMEOUT, build_messages, build_tools
-from harness.core.llm import LLM, ModelError, TransientModelError, llm_for_provider
+from harness.core.llm import LLM, ModelError, ModelRetries, OpenAICompatible, TransientModelError, llm_for_provider
 from harness.core.multimodal import artifact_block, persist_content
 from harness.execution.computer_cli import COMPUTER_HELP, parse_computer_command
 from harness.execution.router import WorkerCallError, WorkerDisconnected, WorkerManager, WorkerUnavailable
@@ -176,59 +176,58 @@ class Agent:
         tools = build_tools(cli_capabilities)
         llm = self.llm if llm is None else llm
         stream_complete = getattr(llm, "stream_complete", None)
-        generation = {}
-        if stream_complete is None:
-            reply = await llm.complete(messages, tools)
-        else:
-            for attempt in range(3):
-                generation = {"generation_id": uuid4().hex}
-                loop = asyncio.get_running_loop()
-                buffered: dict[str, list[str]] = {}
-                last_flush = float("-inf")
-                scheduled: asyncio.TimerHandle | None = None
+        retries = ModelRetries()
+        while True:
+            generation = {"generation_id": uuid4().hex}
+            loop = asyncio.get_running_loop()
+            buffered: dict[str, list[str]] = {}
+            last_flush = float("-inf")
+            scheduled: asyncio.TimerHandle | None = None
 
-                def flush():
-                    nonlocal last_flush, scheduled
-                    scheduled = None
-                    if buffered:
-                        delta = {key: "".join(parts) for key, parts in buffered.items()}
-                        self.store.event(run_id, "assistant_delta", {**generation, **delta})
-                        buffered.clear()
-                        last_flush = loop.time()
+            def flush():
+                nonlocal last_flush, scheduled
+                scheduled = None
+                if buffered:
+                    delta = {key: "".join(parts) for key, parts in buffered.items()}
+                    self.store.event(run_id, "assistant_delta", {**generation, **delta})
+                    buffered.clear()
+                    last_flush = loop.time()
 
-                def on_delta(delta: dict[str, str]):
-                    nonlocal scheduled
-                    for key, text in delta.items():
-                        buffered.setdefault(key, []).append(text)
-                    if scheduled is None:
-                        delay = last_flush + ASSISTANT_DELTA_INTERVAL - loop.time()
-                        if delay <= 0:
-                            flush()
-                        else:
-                            scheduled = loop.call_later(delay, flush)
+            def on_delta(delta: dict[str, str]):
+                nonlocal scheduled
+                for key, text in delta.items():
+                    buffered.setdefault(key, []).append(text)
+                if scheduled is None:
+                    delay = last_flush + ASSISTANT_DELTA_INTERVAL - loop.time()
+                    if delay <= 0:
+                        flush()
+                    else:
+                        scheduled = loop.call_later(delay, flush)
 
-                try:
+            try:
+                if isinstance(llm, OpenAICompatible):
+                    reply = await llm.stream_complete(messages, tools, on_delta=on_delta, retries=retries)
+                elif stream_complete is not None:
                     reply = await stream_complete(messages, tools, on_delta=on_delta)
-                except TransientModelError:
-                    if attempt == 2:
-                        raise
-                    if scheduled is not None:
-                        scheduled.cancel()
-                    flush()
-                    self.store.event(run_id, "model_retry", {"attempt": attempt + 1})
                 else:
-                    break
-                finally:
-                    if scheduled is not None:
-                        scheduled.cancel()
-                    flush()
-                await asyncio.sleep(2 ** attempt)
+                    reply = await llm.complete(messages, tools)
+                message, calls = self._normalize(reply)
+            except TransientModelError:
+                if not retries.take():
+                    raise
+            else:
+                break
+            finally:
+                if scheduled is not None:
+                    scheduled.cancel()
+                flush()
+            self.store.event(run_id, "model_retry", {"attempt": retries.used})
+            await retries.backoff()
         if reply.get("_compatibility") == {"reasoning_effort": "none"} and not any(
             event["type"] == "model_compatibility" and event["data"].get("reasoning_effort") == "none"
             for event in self.store.events(run_id, include_deltas=False)
         ):
             self.store.event(run_id, "model_compatibility", {"reasoning_effort": "none"})
-        message, calls = self._normalize(reply)
         self.store.event(run_id, "assistant", {**generation, "message": message, "calls": calls,
                                                "usage": reply.get("_usage")})
 
@@ -266,7 +265,7 @@ class Agent:
 
     def _normalize(self, reply: dict) -> tuple[dict, list[dict]]:
         if not isinstance(reply, dict):
-            raise ModelError("Model returned an invalid assistant message.")
+            raise TransientModelError("Model returned an invalid assistant message.")
         text = reply.get("content")
         if text is not None and not isinstance(text, str):
             raise ModelError("Model returned invalid assistant content.")
@@ -285,9 +284,9 @@ class Agent:
                 provider_id, function = item["id"], item["function"]
                 name, arguments = function["name"], function["arguments"]
             except (KeyError, TypeError) as error:
-                raise ModelError("Model returned a malformed tool call.") from error
+                raise TransientModelError("Model returned a malformed tool call.") from error
             if not all(isinstance(value, str) for value in (provider_id, name, arguments)):
-                raise ModelError("Model tool calls require string IDs, names and arguments.")
+                raise TransientModelError("Model tool calls require string IDs, names and arguments.")
             if not provider_id or provider_id in ids or len(arguments) > 65_536:
                 raise ModelError("Model returned duplicate IDs or oversized tool arguments.")
             ids.add(provider_id)
@@ -301,7 +300,7 @@ class Agent:
         if calls:
             message["tool_calls"] = tool_calls
         elif not text:
-            raise ModelError("Model returned neither text nor tool calls.")
+            raise TransientModelError("Model returned neither text nor tool calls.")
         return message, calls
 
     async def _deliver(self, run: dict, capabilities: dict, calls: list[dict], events: list[dict],

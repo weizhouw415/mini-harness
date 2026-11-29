@@ -338,6 +338,11 @@ class RunStore:
     def add_upload(self, name: str, content: bytes) -> dict:
         return self._save_file(None, "upload", name, content, file_mime(name))
 
+    def discard_unattached_uploads(self, upload_ids: list[str]):
+        with self.connect() as db:
+            db.executemany("DELETE FROM run_files WHERE id = ? AND source = 'upload' AND run_id IS NULL",
+                           [(upload_id,) for upload_id in upload_ids])
+
     def add_run_file(self, run_id: str, source: Literal["output", "preview"], path: str,
                      content: bytes, *, mime_type: str | None = None, legacy_name: str | None = None) -> dict:
         return self._save_file(run_id, source, path, content, mime_type, legacy_name)

@@ -165,8 +165,9 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         agent.schedule(run["id"])
         return store.get(run["id"], include_files=True)
 
-    def start_feishu(task: str, session_id: str | None, run_id: str):
-        return start(task, session_id, None, "auto", worker_target="browser", run_id=run_id, channel="feishu")
+    def start_feishu(task: str, session_id: str | None, run_id: str, *, upload_ids: list[str]):
+        return start(task, session_id, None, "auto", upload_ids, worker_target="browser", run_id=run_id,
+                     channel="feishu")
 
     def decide_approval(run_id: str, request: ApprovalRequest):
         run = store.get(run_id)
