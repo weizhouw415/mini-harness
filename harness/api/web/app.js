@@ -991,7 +991,7 @@ function appendEvents(view, events, id) {
       view.generation?.reasoningRow?.entry.remove();
       view.generation?.update?.entry.remove();
       view.generation = null;
-      addTraceEntry(view, "activity", "模型连接中断，正在重试", `第 ${data.attempt} 次重试`, event.created_at);
+      addTraceEntry(view, "activity", "模型请求失败，正在重试", `第 ${data.attempt} 次重试`, event.created_at);
     } else if (type === "model_compatibility" && data.reasoning_effort === "none") {
       addTraceEntry(view, "activity", "模型兼容模式", "该模型通过 Chat Completions 调用工具时已自动关闭推理。", event.created_at);
     } else if (data.call_id && traceCallEvents.has(type)) {
@@ -1533,12 +1533,12 @@ function showFeishuSettings(data) {
   $("feishu-scan-start").classList.toggle("primary", !data.app_id);
   $("feishu-scan-heading").textContent = data.app_id ? "机器人权限" : "扫码连接机器人";
   $("feishu-scan-description").textContent = data.app_id
-    ? "已有机器人发不出附件时，可扫码补开上传文件权限。"
-    : "用飞书扫一扫。新机器人会同时申请发送附件所需的权限。";
+    ? "已有机器人无法收发附件时，可扫码补充消息读取和资源权限。"
+    : "用飞书扫一扫。新机器人会同时申请收发附件所需的权限。";
   const consoleLink = $("feishu-upload-console");
   consoleLink.hidden = !data.app_id;
   if (data.app_id) consoleLink.href = "https://open.feishu.cn/app/" + encodeURIComponent(data.app_id)
-    + "/auth?q=im%3Aresource%3Aupload&op_from=openapi";
+    + "/auth?q=im%3Aresource&op_from=openapi";
   updateFeishuSecretHint();
   showFeishuStatus(data);
   if (!feishuRegistrationId && !feishuScanPending) {
@@ -1556,7 +1556,7 @@ function showFeishuScan(data) {
   const upload = data.mode === "upload";
   const message = {
     starting: "正在生成二维码…",
-    waiting: upload ? "请用有应用管理权限的飞书账号扫码，确认开通上传文件 V2。" : "请用手机飞书扫一扫，并在手机上确认创建。",
+    waiting: upload ? "请用有应用管理权限的飞书账号扫码，确认开通附件收发权限。" : "请用手机飞书扫一扫，并在手机上确认创建。",
     saving: upload ? "已确认授权，正在刷新连接…" : "已授权，正在保存连接…",
     completed: upload ? "已完成扫码确认。如飞书要求审核或发布，请在开放平台完成。" : "已保存机器人。请在飞书打开机器人，发送一条单聊消息。",
     cancelled: "已取消扫码配置。",

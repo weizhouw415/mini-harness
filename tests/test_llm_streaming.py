@@ -1,11 +1,13 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from harness.core.llm import ModelError, OpenAICompatible
+from harness.core.agent import Agent
+from harness.core.llm import ModelError, OpenAICompatible, TransientModelError
+from tests.test_model_retry import Store
 
 
 def _event(delta=None, *, finish=None, usage=None):
@@ -41,6 +43,50 @@ class ModelStreamingTest(unittest.IsolatedAsyncioTestCase):
         return patch("harness.core.llm.httpx.AsyncClient", side_effect=lambda **kwargs: client(
             **kwargs, transport=httpx.MockTransport(handle),
         ))
+
+    async def test_turn_recovers_from_malformed_stream_and_http_429(self):
+        malformed = {"index": 0, "id": "call_a", "type": "function", "function": "invalid"}
+        stream = _event({"content": "discarded"}) + _event({"tool_calls": [malformed]})
+        responses = iter([
+            httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream),
+            httpx.Response(429, json={"error": {"message": "rate limited"}}),
+            httpx.Response(200, json={"choices": [{"message": {"content": "complete"}}]}),
+        ])
+        handler = httpx.MockTransport(lambda _: next(responses))
+        client = httpx.AsyncClient
+        store = Store()
+        with patch("harness.core.llm.httpx.AsyncClient", side_effect=lambda **kwargs: client(
+            **kwargs, transport=handler,
+        )), patch("harness.core.agent.asyncio.sleep", new_callable=AsyncMock):
+            await Agent(None, store, None, self.model)._complete_turn("run", [])
+        self.assertEqual([item["data"]["attempt"] for item in store.items if item["type"] == "model_retry"], [1, 2])
+        self.assertEqual(store.items[-1]["data"]["message"]["content"], "complete")
+        self.assertEqual(store.items[-1]["data"]["calls"], [])
+
+    async def test_noninteractive_completion_retries_transient_provider_failures(self):
+        response = httpx.Response(503, json={"error": {"message": "temporary failure"}})
+        with self._mock(response), patch("harness.core.llm.asyncio.sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(TransientModelError, "HTTP 503"):
+                await self.model.complete([], [])
+        self.assertEqual(len(self.requests), 3)
+
+    async def test_compatibility_resend_shares_the_turn_retry_limit(self):
+        message = "Function tools with reasoning_effort are not supported. Set reasoning_effort to 'none'."
+        requests = []
+
+        def handle(request):
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                return httpx.Response(400, json={"error": {"message": message}})
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
+
+        client = httpx.AsyncClient
+        with patch("harness.core.llm.httpx.AsyncClient", side_effect=lambda **kwargs: client(
+            **kwargs, transport=httpx.MockTransport(handle),
+        )), patch("harness.core.agent.asyncio.sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(TransientModelError, "HTTP 503"):
+                await Agent(None, Store(), None, self.model)._complete_turn("run", [])
+        self.assertEqual([request.get("reasoning_effort") for request in requests], [None, "none", "none"])
 
     async def test_emits_progress_before_more_network_data_and_assembles_interleaved_calls(self):
         updates = []
@@ -97,7 +143,7 @@ class ModelStreamingTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(finish=finish):
                 response = httpx.Response(200, headers={"content-type": "text/event-stream"}, content=partial + finish)
                 with self._mock(response), self.assertRaises(ModelError):
-                    await self.model.complete([], [])
+                    await self.model.stream_complete([], [])
 
     async def test_limit_reports_last_partial_text_and_reasoning_before_error(self):
         updates = []
@@ -156,7 +202,7 @@ class ModelStreamingTest(unittest.IsolatedAsyncioTestCase):
                 self.requests.clear()
                 with self._mock(httpx.Response(status, json={"error": {"message": error}})):
                     with self.assertRaises(ModelError):
-                        await self.model.complete([], tools)
+                        await self.model.stream_complete([], tools)
                 self.assertEqual(len(self.requests), count)
 
     async def test_no_retry_for_stream_errors_even_if_message_mentions_reasoning_none(self):

@@ -14,6 +14,28 @@ from harness.channels.feishu_transport import FeishuCardUnavailable, FeishuReply
 
 
 class FeishuTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_download_uses_message_resource_endpoint_and_enforces_limit(self):
+        def respond(request):
+            if request.url.path.endswith("/tenant_access_token/internal"):
+                return httpx.Response(200, json={"code": 0, "tenant_access_token": "t_test", "expire": 7200})
+            self.assertEqual(request.url.path, "/open-apis/im/v1/messages/om_source/resources/file_test")
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url.params["type"], "file")
+            self.assertEqual(request.headers["Authorization"], "Bearer t_test")
+            return httpx.Response(200, content=b"file", headers={
+                "Content-Type": "text/plain", "Content-Disposition": "attachment; filename*=UTF-8''%E8%AF%B4%E6%98%8E.txt",
+            })
+
+        client = httpx.AsyncClient
+        with patch.object(feishu_transport.httpx, "AsyncClient", side_effect=lambda **kwargs: client(
+            transport=httpx.MockTransport(respond), **kwargs,
+        )):
+            transport = FeishuTransport("cli_test", "test-secret")
+            self.assertEqual(await transport.download_resource("om_source", "file_test", "file", limit=4),
+                             (b"file", "说明.txt", "text/plain"))
+            with self.assertRaisesRegex(FeishuTransportError, "20 MiB"):
+                await transport.download_resource("om_source", "file_test", "file", limit=3)
+
     async def test_presentation_is_uploaded_and_replied_as_a_file(self):
         requests = []
 
@@ -124,7 +146,7 @@ class FeishuTransportTest(unittest.IsolatedAsyncioTestCase):
                 submit("p2p")
                 await asyncio.wait_for(accepting.wait(), 2)
                 self.assertTrue(sent.empty())
-                self.assertEqual(received, [("om_test", "ou_test", "你好")])
+                self.assertEqual(received, [("om_test", "ou_test", "text", {"text": "你好"})])
                 release.set()
                 self.assertEqual(json.loads((await asyncio.wait_for(sent.get(), 2)).payload), {"code": 200})
                 enqueue({"header": {"app_id": "cli_test", "event_type": "card.action.trigger"},

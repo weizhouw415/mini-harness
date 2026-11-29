@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Callable
@@ -22,6 +23,21 @@ class ModelError(RuntimeError):
 
 class TransientModelError(ModelError):
     """A model response was interrupted and may be retried safely."""
+
+
+@dataclass
+class ModelRetries:
+    used: int = 0
+    reasoning_none: bool = False
+
+    def take(self) -> bool:
+        if self.used >= 2:
+            return False
+        self.used += 1
+        return True
+
+    async def backoff(self) -> None:
+        await asyncio.sleep(2 ** (self.used - 1))
 
 
 DeltaHandler = Callable[[dict[str, str]], None]
@@ -62,6 +78,8 @@ def _check_finish(reason: object) -> None:
         raise ModelError("Model reached its output limit before completing the response.")
     if reason == "content_filter":
         raise ModelError("Model service filtered the response.")
+    if isinstance(reason, str) and reason.lower().replace(" ", "_") == "malformed_tool_call":
+        raise TransientModelError("Model service reported a malformed tool call.")
     raise ModelError("Model service did not finish the response successfully.")
 
 
@@ -80,12 +98,15 @@ class _ToolCall:
     def append(self, chunk: dict) -> None:
         kind = chunk.get("type")
         function = chunk.get("function")
-        if kind not in (None, "function") or function is not None and not isinstance(function, dict):
-            raise ModelError("Model stream contained a malformed tool call.")
+        if kind not in (None, "function"):
+            raise TransientModelError("Model stream contained a malformed tool call. Unexpected tool type.")
+        if function is not None and not isinstance(function, dict):
+            raise TransientModelError("Model stream contained a malformed tool call. Expected a function object.")
         function = function or {}
         identifier, name, arguments = chunk.get("id"), function.get("name"), function.get("arguments")
-        if any(value is not None and not isinstance(value, str) for value in (identifier, name, arguments)):
-            raise ModelError("Model stream contained a malformed tool call.")
+        for field_name, value in (("id", identifier), ("name", name), ("arguments", arguments)):
+            if value is not None and not isinstance(value, str):
+                raise TransientModelError(f"Model stream contained a malformed tool call. Expected {field_name} to be text.")
         if identifier and identifier != self.identifier:
             self.identifier += identifier
         if name and name != self.name:
@@ -98,13 +119,13 @@ class _ToolCall:
     def result(self) -> dict:
         arguments = self.arguments.getvalue()
         if not self.identifier or not self.name:
-            raise ModelError("Model stream contained an incomplete tool call.")
+            raise TransientModelError("Model stream contained an incomplete tool call.")
         try:
             parsed = json.loads(arguments)
         except ValueError as error:
-            raise ModelError("Model stream contained incomplete or invalid tool arguments.") from error
+            raise TransientModelError("Model stream contained incomplete or invalid tool arguments.") from error
         if not isinstance(parsed, dict):
-            raise ModelError("Model tool arguments must be a JSON object.")
+            raise TransientModelError("Model tool arguments must be a JSON object.")
         return {"id": self.identifier, "type": "function", "function": {"name": self.name, "arguments": arguments}}
 
 
@@ -148,7 +169,7 @@ class _StreamedReply:
             for call in calls:
                 index = call.get("index") if isinstance(call, dict) else None
                 if type(index) is not int or not 0 <= index < 8:
-                    raise ModelError("Model stream contained an invalid tool-call index.")
+                    raise TransientModelError("Model stream contained an invalid tool-call index.")
                 if index not in self.calls:
                     self.calls[index] = _ToolCall()
                 self.calls[index].append(call)
@@ -171,10 +192,10 @@ class _StreamedReply:
             message["reasoning_content"] = "".join(self.reasoning)
         if self.calls:
             if set(self.calls) != set(range(len(self.calls))):
-                raise ModelError("Model stream omitted part of the tool-call list.")
+                raise TransientModelError("Model stream omitted part of the tool-call list.")
             calls = [self.calls[index].result() for index in range(len(self.calls))]
             if len({call["id"] for call in calls}) != len(calls):
-                raise ModelError("Model stream repeated a tool-call ID.")
+                raise TransientModelError("Model stream repeated a tool-call ID.")
             message["tool_calls"] = calls
         return message
 
@@ -203,6 +224,15 @@ async def _sse_events(response: httpx.Response) -> AsyncIterator[tuple[str, str]
         raise TransientModelError("Model stream ended inside an event.")
 
 
+def _provider_failure(prefix: str, error: object) -> ModelError:
+    detail = _error_detail(error)
+    code = error.get("code") if isinstance(error, dict) else None
+    if any(re.search(r"malformed[ _-]+tool[ _-]+call", value, re.I)
+           for value in (detail, str(code))):
+        return TransientModelError(prefix + detail)
+    return ModelError(prefix + detail)
+
+
 async def _sse_reply(response: httpx.Response, on_delta: DeltaHandler | None) -> dict:
     streamed = _StreamedReply(on_delta)
     async for event, data in _sse_events(response):
@@ -211,8 +241,8 @@ async def _sse_reply(response: httpx.Response, on_delta: DeltaHandler | None) ->
                 body = json.loads(data)
             except ValueError:
                 body = None
-            detail = _error_detail(body.get("error", body)) if isinstance(body, dict) else ""
-            raise ModelError(f"Model service reported a stream error.{detail}")
+            raise _provider_failure("Model service reported a stream error.",
+                                    body.get("error", body) if isinstance(body, dict) else data)
         if data.strip() == "[DONE]":
             return streamed.result(done=True)
         if not data.strip():
@@ -221,7 +251,7 @@ async def _sse_reply(response: httpx.Response, on_delta: DeltaHandler | None) ->
         if not isinstance(body, dict):
             raise TypeError("Invalid model stream chunk")
         if body.get("error") is not None:
-            raise ModelError(f"Model service reported a stream error.{_error_detail(body['error'])}")
+            raise _provider_failure("Model service reported a stream error.", body["error"])
         streamed.add(body)
     return streamed.result(done=False)
 
@@ -232,7 +262,7 @@ async def _json_reply(response: httpx.Response, on_delta: DeltaHandler | None) -
     if not isinstance(body, dict):
         raise TypeError("Invalid model response")
     if body.get("error") is not None:
-        raise ModelError(f"Model service returned an error.{_error_detail(body['error'])}")
+        raise _provider_failure("Model service returned an error.", body["error"])
     choice = _primary_choice(body.get("choices"))
     if choice is None or not isinstance(message := choice.get("message"), dict):
         raise TypeError("Invalid assistant message")
@@ -258,10 +288,17 @@ class OpenAICompatible:
         self.model_id = model_id
 
     async def complete(self, messages: list[dict], tools: list[dict]) -> dict:
-        return await self.stream_complete(messages, tools)
+        retries = ModelRetries()
+        while True:
+            try:
+                return await self.stream_complete(messages, tools, retries=retries)
+            except TransientModelError:
+                if not retries.take():
+                    raise
+            await retries.backoff()
 
     async def stream_complete(self, messages: list[dict], tools: list[dict], *,
-                              on_delta: DeltaHandler | None = None) -> dict:
+                              on_delta: DeltaHandler | None = None, retries: ModelRetries | None = None) -> dict:
         pinned = self.config.provider(self.provider_id) if self.provider_id is not None else None
         config = pinned if pinned is not None else self.config.values
         if not config["model"]:
@@ -269,8 +306,11 @@ class OpenAICompatible:
         model = self.model_id if pinned is not None and self.model_id in pinned.get("models", []) else config["model"]
         payload = {"model": model, "messages": messages, "stream": True,
                    "stream_options": {"include_usage": True}}
+        retries = ModelRetries() if retries is None else retries
         if tools:
             payload["tools"] = tools
+            if retries.reasoning_none:
+                payload["reasoning_effort"] = "none"
         headers = {"Accept": "text/event-stream, application/json"}
         if self.session_id:
             headers["x-harness-session-id"] = self.session_id
@@ -280,7 +320,7 @@ class OpenAICompatible:
         try:
             timeout = httpx.Timeout(90, read=15 * 60)
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-                for attempt in range(2):
+                while True:
                     async with client.stream("POST", url, headers=headers, json=payload) as response:
                         if not response.is_success:
                             detail = ""
@@ -297,23 +337,27 @@ class OpenAICompatible:
                                     detail = _error_detail(provider_error)
                             except (ValueError, httpx.RequestError):
                                 pass
-                            if (attempt == 0 and tools and response.status_code == 400
-                                    and _requires_reasoning_none(provider_error)):
+                            status = response.status_code
+                            if (tools and status == 400 and not retries.reasoning_none
+                                    and _requires_reasoning_none(provider_error) and retries.take()):
+                                retries.reasoning_none = True
                                 payload["reasoning_effort"] = "none"
                                 continue
-                            raise ModelError(f"Model service returned HTTP {response.status_code}.{detail}")
+                            if status in {408, 429} or 500 <= status < 600:
+                                raise TransientModelError(f"Model service returned HTTP {status}.{detail}")
+                            raise ModelError(f"Model service returned HTTP {status}.{detail}")
                         content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
                         if content_type == "text/event-stream":
                             result = await _sse_reply(response, on_delta)
                         else:
                             result = await _json_reply(response, on_delta)
-                        if attempt:
+                        if retries.reasoning_none:
                             result["_compatibility"] = {"reasoning_effort": "none"}
                         return result
         except httpx.RequestError as error:
             raise TransientModelError(f"Model request failed ({type(error).__name__}).") from error
         except (KeyError, IndexError, TypeError, ValueError) as error:
-            raise ModelError("Model response did not contain a valid assistant message.") from error
+            raise TransientModelError("Model response did not contain a valid assistant message.") from error
 
 
 def llm_for_provider(llm: LLM, provider_id: str | None, *, session_id: str | None = None, model_id: str | None = None) -> LLM:

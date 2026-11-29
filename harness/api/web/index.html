@@ -258,7 +258,7 @@
                   <button id="feishu-scan-start" class="primary" type="button" disabled>生成二维码</button>
                   <button id="feishu-scan-cancel" type="button" hidden>取消扫码</button>
                 </div>
-                <a class="feishu-scan-link" id="feishu-upload-console" target="_blank" rel="noopener noreferrer" hidden>在飞书开放平台开通上传权限</a>
+                <a class="feishu-scan-link" id="feishu-upload-console" target="_blank" rel="noopener noreferrer" hidden>在飞书开放平台管理权限</a>
               </div>
             </div>
             <div id="feishu-scan-result" class="feishu-scan-result" hidden>
@@ -277,7 +277,7 @@
             <details>
               <summary>管理已有机器人</summary>
               <div class="feishu-manual-fields">
-                <p class="settings-note">在飞书企业自建应用中启用机器人。保存配置并连接后，在飞书后台启用长连接，订阅接收消息 <code>im.message.receive_v1</code> 和卡片回传 <code>card.action.trigger</code>。开通单聊消息读取、应用身份发消息、发送和删除表情回复及上传文件 V2（<code>im:resource:upload</code>）权限后发布应用。 <a href="https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-" target="_blank" rel="noopener noreferrer">长连接配置指南</a></p>
+                <p class="settings-note">在飞书企业自建应用中启用机器人。保存配置并连接后，在飞书后台启用长连接，订阅接收消息 <code>im.message.receive_v1</code> 和卡片回传 <code>card.action.trigger</code>。开通单聊消息读取、应用身份发消息、发送和删除表情回复以及消息读取（<code>im:message:readonly</code>）和资源收发（<code>im:resource</code>）权限后发布应用。 <a href="https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-" target="_blank" rel="noopener noreferrer">长连接配置指南</a></p>
                 <label class="capability-option" for="feishu-enabled"><span><strong>启用飞书连接</strong><small>允许名单内的用户可以与机器人单聊。</small></span><input id="feishu-enabled" type="checkbox" role="switch"></label>
                 <label for="feishu-app-id">App ID</label>
                 <input id="feishu-app-id" maxlength="128" pattern="cli_[A-Za-z0-9_]+" placeholder="cli_…" spellcheck="false">
