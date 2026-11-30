@@ -1,7 +1,9 @@
 """Safely open workspace directory entries."""
 
 import os
+import shutil
 import stat
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -59,3 +61,21 @@ def _directory(parent: int | Path, name: str | None = None):
         yield descriptor
     finally:
         os.close(descriptor)
+
+
+def remove_tree(path: Path) -> None:
+    """Remove a run workspace, retrying transient Windows sharing violations.
+
+    A WSL relay or browser child can briefly hold a handle to the workspace after
+    it exits, so Windows may report the directory as still in use (WinError 32).
+    """
+    for attempt in range(10):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 9:
+                raise
+            time.sleep(0.2)

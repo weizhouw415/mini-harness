@@ -26,7 +26,7 @@ class ReviewJobsTest(unittest.IsolatedAsyncioTestCase):
             document = existing / 'SKILL.md'
             original = '---\nname: existing\ndescription: Existing workflow\n---\n\nOriginal instructions.\n'
             updated = '---\nname: existing\ndescription: Existing workflow\n---\n\nImproved instructions.\n'
-            document.write_text(original)
+            document.write_text(original, newline="")
             jobs = SkillReviewJobs(store, SimpleNamespace(complete=AsyncMock()), skills)
             proposal = {'status': 'proposed', 'action': 'update', 'name': 'existing',
                         'content': updated, 'base_content': original}

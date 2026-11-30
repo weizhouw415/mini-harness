@@ -3,6 +3,7 @@ import contextlib
 import os
 import signal
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -72,3 +73,52 @@ async def run_shell(
         "stdout": stdout[0], "stderr": stderr[0], "exit_code": exit_code,
         "timed_out": timed_out, "truncated": stdout[1] or stderr[1],
     }
+
+
+def windows_environment() -> dict[str, str]:
+    names = {
+        "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "TMPDIR", "TMP", "TEMP", "LANG", "TERM", "LOCALAPPDATA", "APPDATA",
+    }
+    return {name: value for name, value in os.environ.items() if name.upper() in names}
+
+
+async def wsl_path(path: Path, executable: str, environment: dict[str, str]) -> str:
+    conversion = await run_shell(
+        [executable, "--exec", "wslpath", "-a", "-u", str(path)],
+        cwd=path, environment=environment, timeout=10,
+    )
+    linux_path = conversion["stdout"].strip()
+    if conversion["exit_code"] != 0 or not linux_path.startswith("/"):
+        raise RuntimeError("WSL could not convert the path")
+    return linux_path
+
+
+async def host_bash_path(path: Path) -> str:
+    """Translate a host path for the configured Windows Bash, when needed."""
+    if sys.platform != "win32" or os.getenv("MINI_DESKTOP_BASH_KIND", "git-bash") != "wsl":
+        return path.as_posix()
+    executable = os.getenv("MINI_DESKTOP_BASH_PATH") or "wsl.exe"
+    return await wsl_path(path, executable, windows_environment())
+
+
+async def windows_bash_arguments(path: Path, options: list[str], *, environment: dict[str, str],
+                                 linux_path: str | None = None) -> list[str]:
+    """Resolve Git Bash or WSL for a Windows host (MINI_DESKTOP_BASH_* configuration)."""
+    configured_path = os.getenv("MINI_DESKTOP_BASH_PATH")
+    kind = os.getenv("MINI_DESKTOP_BASH_KIND", "git-bash")
+    if kind == "git-bash":
+        candidates = [
+            Path(os.environ[key]) / "Git" / "bin" / "bash.exe"
+            for key in ("ProgramFiles", "ProgramFiles(x86)") if key in os.environ
+        ]
+        executable = configured_path or next((str(candidate) for candidate in candidates if candidate.is_file()), None)
+        if not executable:
+            raise RuntimeError("Git Bash was not found. Set MINI_DESKTOP_BASH_PATH or use WSL")
+        return [executable, *options]
+    if kind == "wsl":
+        executable = configured_path or "wsl.exe"
+        if linux_path is None:
+            linux_path = await wsl_path(path, executable, environment)
+        return [executable, "--cd", linux_path, "--exec", "/bin/bash", *options]
+    raise ValueError("MINI_DESKTOP_BASH_KIND must be git-bash or wsl")

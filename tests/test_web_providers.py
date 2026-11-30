@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,7 +43,8 @@ class WebProvidersTest(unittest.IsolatedAsyncioTestCase):
                 })).raise_for_status()
                 (await client.put(f"/ui/providers/{second_id}/activate", headers=HEADERS)).raise_for_status()
                 self.assertEqual((await client.get("/ui/model", headers=HEADERS)).json()["model"], "model-b")
-                self.assertEqual((settings.data_dir / "model.json").stat().st_mode & 0o777, 0o600)
+                if os.name != "nt":  # Windows enforces access through ACLs, not POSIX mode bits.
+                    self.assertEqual((settings.data_dir / "model.json").stat().st_mode & 0o777, 0o600)
                 self.assertEqual(ModelConfig(settings).values["api_key"], "secret-b")
                 (await client.put(f"/ui/providers/{first_id}/activate", headers=HEADERS)).raise_for_status()
                 self.assertEqual(ModelConfig(settings).values["api_key"], "secret-a")

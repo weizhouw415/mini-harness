@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,7 +33,8 @@ class WebModelTest(unittest.IsolatedAsyncioTestCase):
                 saved = (await client.put("/ui/model", headers=local_headers, json=config)).raise_for_status().json()
                 self.assertTrue(saved["has_api_key"])
                 self.assertNotIn("api_key", saved)
-                self.assertEqual((settings.data_dir / "model.json").stat().st_mode & 0o777, 0o600)
+                if os.name != "nt":  # Windows enforces access through ACLs, not POSIX mode bits.
+                    self.assertEqual((settings.data_dir / "model.json").stat().st_mode & 0o777, 0o600)
                 reused = (await client.put("/ui/model", headers=local_headers, json={
                     "model": "renamed", "base_url": config["base_url"],
                 })).raise_for_status().json()
