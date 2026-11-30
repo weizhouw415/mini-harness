@@ -1,7 +1,7 @@
 import asyncio
-import contextlib
 import os
-import shutil
+import shlex
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,7 +12,8 @@ from workers.common.artifacts import add_artifact_content, artifact_requests, st
 from workers.common.browser import BROWSER_ACTIONS, BrowserController, BrowserSession
 from workers.common.computer_cli import run_computer_cli
 from workers.common.config import env_flag
-from workers.common.shell import run_shell
+from workers.common.filesystem import remove_tree
+from workers.common.shell import host_bash_path, run_shell, windows_bash_arguments, windows_environment
 
 
 @dataclass
@@ -65,6 +66,23 @@ class WorkerBackend:
                 raise ValueError("Run is closed")
             stage_upload(run.path, path, offset, total, data)
 
+    async def bash_path(self, path: Path) -> str:
+        return await host_bash_path(path)
+
+    async def _windows_bash(self, path: Path, options: list[str], environment: dict[str, str],
+                            command: str) -> tuple[list[str], dict[str, str], str]:
+        if os.getenv("MINI_DESKTOP_BASH_KIND", "git-bash") == "wsl":
+            # WSL builds its own process environment, so export the run isolation
+            # inside Bash instead of relying on the Windows environment.
+            linux_path = await host_bash_path(path)
+            environment = windows_environment()
+            arguments = await windows_bash_arguments(path, options, environment=environment, linux_path=linux_path)
+            command = (f"export PATH=/usr/local/bin:/usr/bin:/bin HOME={shlex.quote(linux_path)} "
+                       f"TMPDIR={shlex.quote(linux_path)} LANG=C.UTF-8\n" + command)
+            return arguments, environment, command
+        # Git Bash translates Windows-style HOME and TMPDIR paths itself.
+        return await windows_bash_arguments(path, options, environment=environment), environment, command
+
     async def bash(self, run_id: str, command: str, timeout: float, *,
                    cli_capabilities: dict[str, bool] | None = None) -> dict:
         run = self._get_run(run_id)
@@ -72,15 +90,15 @@ class WorkerBackend:
             if run.closed:
                 raise ValueError("Run is closed")
             safe = is_safe_bash(command)
-            arguments = ["/bin/bash", "--noprofile", "--norc"]
+            options = ["--noprofile", "--norc"] + (["-p"] if safe else [])
             environment = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(run.path),
                            "TMPDIR": str(run.path), "LANG": "C.UTF-8"}
             if safe:
-                return await run_shell(
-                    [*arguments, "-p", "-c", "PATH=/usr/bin:/bin\n" + command],
-                    cwd=run.path, timeout=timeout, environment=environment,
-                )
-            if cli_capabilities is not None and not any(cli_capabilities.values()):
+                command = "PATH=/usr/bin:/bin\n" + command
+            arguments = ["/bin/bash", *options]
+            if sys.platform == "win32":
+                arguments, environment, command = await self._windows_bash(run.path, options, environment, command)
+            if safe or (cli_capabilities is not None and not any(cli_capabilities.values())):
                 return await run_shell(
                     [*arguments, "-c", command], cwd=run.path, timeout=timeout, environment=environment,
                 )
@@ -115,8 +133,7 @@ class WorkerBackend:
         run.closed = True
         async with run.lock:
             await self._browser.close_session(run.browser_session)
-            with contextlib.suppress(FileNotFoundError):
-                await asyncio.to_thread(shutil.rmtree, run.path)
+            await asyncio.to_thread(remove_tree, run.path)
             self._runs.pop(run_id, None)
 
     async def close(self) -> None:

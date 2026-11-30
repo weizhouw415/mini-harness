@@ -48,3 +48,29 @@ def test_first_launch_initializes_runtime_and_reuses_credentials(tmp_path):
             local.main(headless=True)
         assert config.read_text(encoding="utf-8") == contents
         assert popen.call_args_list[0].kwargs["env"]["HARNESS_API_TOKEN"] == "explicit-token"
+
+
+def test_local_launch_enables_desktop_bash_by_default(tmp_path):
+    with (
+        patch.object(Path, "home", return_value=tmp_path),
+        patch.dict(os.environ, {}, clear=True),
+        patch.object(local.sys, "platform", "win32"),
+        patch.object(local.socket, "socket"),
+        patch.object(local.signal, "signal"),
+        patch.object(local, "_ensure_feishu_dependencies"),
+        patch.object(local.subprocess, "Popen") as popen,
+    ):
+        popen.return_value.poll.return_value = 0
+        local.main(headless=False)
+        server, desktop, *browsers = popen.call_args_list
+        assert len(browsers) == 3
+        env = desktop.kwargs["env"]
+        assert env["MINI_WORKER_ID"] == "desktop"
+        assert env["MINI_DESKTOP_CONTROL"] == "1"
+        assert env["MINI_DESKTOP_BASH"] == "1"
+
+        # An explicit opt-out from the environment is preserved.
+        popen.reset_mock()
+        with patch.dict(os.environ, {"MINI_DESKTOP_BASH": "0"}):
+            local.main(headless=False)
+        assert popen.call_args_list[1].kwargs["env"]["MINI_DESKTOP_BASH"] == "0"

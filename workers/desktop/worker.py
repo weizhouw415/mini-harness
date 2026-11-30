@@ -3,7 +3,6 @@ import contextlib
 import ctypes
 import io
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +17,8 @@ from workers.common.actions import GUI_ACTIONS, point_fields, scroll_deltas, tex
 from workers.common.artifacts import add_artifact_content, artifact_requests, stage_upload
 from workers.common.computer_cli import run_computer_cli
 from workers.common.config import env_flag
-from workers.common.shell import run_shell
+from workers.common.filesystem import remove_tree
+from workers.common.shell import host_bash_path, run_shell, windows_bash_arguments, windows_environment
 
 
 ACTIONS = (*GUI_ACTIONS, "observe", "press")
@@ -311,42 +311,10 @@ class WorkerBackend:
         options = ["--noprofile", "--norc"] + (["-p"] if safe else []) + ["-c", command]
         if sys.platform != "win32":
             return [configured_path or "/bin/bash", *options]
-        kind = os.getenv("MINI_DESKTOP_BASH_KIND", "git-bash")
-        if kind == "git-bash":
-            candidates = [
-                Path(os.environ[key]) / "Git" / "bin" / "bash.exe"
-                for key in ("ProgramFiles", "ProgramFiles(x86)") if key in os.environ
-            ]
-            executable = configured_path or next((str(path) for path in candidates if path.is_file()), None)
-            if not executable:
-                raise RuntimeError("Git Bash was not found. Set MINI_DESKTOP_BASH_PATH or use WSL")
-            return [executable, *options]
-        if kind == "wsl":
-            executable = configured_path or "wsl.exe"
-            linux_path = await self.bash_path(path)
-            return [executable, "--cd", linux_path, "--exec", "/bin/bash", *options]
-        raise ValueError("MINI_DESKTOP_BASH_KIND must be git-bash or wsl")
+        return await windows_bash_arguments(path, options, environment=windows_environment())
 
     async def bash_path(self, path: Path) -> str:
-        if sys.platform != "win32" or os.getenv("MINI_DESKTOP_BASH_KIND", "git-bash") != "wsl":
-            return path.as_posix()
-        executable = os.getenv("MINI_DESKTOP_BASH_PATH") or "wsl.exe"
-        conversion = await run_shell(
-            [executable, "--exec", "wslpath", "-a", "-u", str(path)],
-            cwd=path, environment=self._bash_environment(), timeout=10,
-        )
-        linux_path = conversion["stdout"].strip()
-        if conversion["exit_code"] != 0 or not linux_path.startswith("/"):
-            raise RuntimeError("WSL could not convert the path")
-        return linux_path
-
-    @staticmethod
-    def _bash_environment() -> dict[str, str]:
-        names = {
-            "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)",
-            "TMPDIR", "TMP", "TEMP", "LANG", "TERM", "LOCALAPPDATA", "APPDATA",
-        }
-        return {name: value for name, value in os.environ.items() if name.upper() in names}
+        return await host_bash_path(path)
 
     async def _watch_pause(self) -> None:
         while not self.pause_file.exists():
@@ -368,7 +336,7 @@ class WorkerBackend:
                 arguments = await self._bash_arguments(run.path, setup + command)
                 self.check_available()
                 shell = asyncio.create_task(run_shell(
-                    arguments, cwd=run.path, environment=self._bash_environment(), timeout=timeout,
+                    arguments, cwd=run.path, environment=windows_environment(), timeout=timeout,
                 ))
                 pause = asyncio.create_task(self._watch_pause())
                 try:
@@ -390,8 +358,7 @@ class WorkerBackend:
             return
         run.closed = True
         async with run.lock:
-            with contextlib.suppress(FileNotFoundError):
-                await asyncio.to_thread(shutil.rmtree, run.path)
+            await asyncio.to_thread(remove_tree, run.path)
             self._runs.pop(run_id, None)
 
     async def close(self) -> None:

@@ -41,9 +41,11 @@ mini-harness local
 
 本地服务和 Worker 以 `~/.mini-harness/` 为进程工作目录，临时文件放在 `tmp/`。桌面和浏览器 Worker 的任务工作区分别位于 `workspaces/` 和 `browser-workspaces/`，可用 `MINI_WORKER_WORKSPACE_ROOT` 覆盖。Python、Playwright 和 pytest 缓存位于 `cache/` 下。
 
-打开 [本地 Web UI](http://127.0.0.1:8000/) 并配置模型。本地启动器会启动一个桌面 Worker 和三个云端浏览器 Worker。操作 macOS 当前桌面时，需为启动进程的应用授予屏幕录制与辅助功能权限。Ctrl+C 停止服务和所有 Worker。
+打开 [本地 Web UI](http://127.0.0.1:8000/) 并配置模型。本地启动器会启动一个桌面 Worker 和三个云端浏览器 Worker，并自动授权该桌面 Worker 的桌面控制与 Bash（`MINI_DESKTOP_CONTROL=1`、`MINI_DESKTOP_BASH=1`）；在本机启动服务即视为授权，显式设置 `MINI_DESKTOP_BASH=0` 可关闭 Bash。操作 macOS 当前桌面时，需为启动进程的应用授予屏幕录制与辅助功能权限。Ctrl+C 停止服务和所有 Worker。
 
 输入框下方默认使用「自动选择」，优先使用空闲的桌面 Worker，也可在桌面忙碌或离线时使用空闲的云端浏览器 Worker。可手动指定环境，也可随时切回「自动选择」。桌面操作使用实际鼠标和键盘，每台桌面同时供一个对话使用。云端浏览器每轮使用独立的 Chromium 会话和工作目录。本地浏览器优先使用本机安装的 Chrome，也可通过 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定浏览器。使用 Playwright 提供的 Chromium 时，将 `PLAYWRIGHT_BROWSERS_PATH` 设为家目录下的 `.mini-harness/cache/playwright`，再运行 `python -m playwright install chromium`。审批卡和运行轨迹会显示操作目标。
+
+Windows 上云端浏览器 Worker 的 Bash 与桌面 Worker 共用 `MINI_DESKTOP_BASH_KIND`（`git-bash` 或 `wsl`）和 `MINI_DESKTOP_BASH_PATH` 配置，默认使用 Git Bash。Git Bash 会把 Windows 风格的 `HOME`/`TMPDIR` 转换为 POSIX 路径；WSL 模式下 Worker 在命令内导出运行工作区作为 `HOME`/`TMPDIR`，保持每轮隔离。
 
 ## 在无桌面的服务器上启动
 
@@ -118,7 +120,7 @@ Docker 中的 Worker 串行处理 Run，每次创建新的工作目录与 Chromi
 | `MINI_WORKER_ID` | 唯一的桌面节点 ID |
 | `MINI_WORKER_SECRET` | 与服务端配置对应的节点共享密钥 |
 | `MINI_DESKTOP_CONTROL=1` | 在设备上授权桌面控制 |
-| `MINI_DESKTOP_BASH=1` | 在设备上另行授权 Bash，默认关闭 |
+| `MINI_DESKTOP_BASH=1` | 在设备上另行授权 Bash，独立 Worker 默认关闭（`mini-harness local` 会自动开启） |
 | `MINI_DESKTOP_BASH_KIND` | Windows 上选择 `git-bash` 或 `wsl` |
 | `MINI_DESKTOP_BASH_PATH` | 可选的 Bash 或 WSL 可执行文件路径 |
 

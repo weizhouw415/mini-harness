@@ -16,13 +16,20 @@ class SkillPublicationTests(unittest.TestCase):
                 publish_new_skill(root, 'sample', content + 'overwrite')
             self.assertEqual((root / 'sample' / 'SKILL.md').read_text(), content)
 
-    def test_reject_invalid_and_symlink(self):
+    def test_reject_invalid(self):
         with TemporaryDirectory() as path:
             root = Path(path)
             with self.assertRaises(ValueError):
                 publish_new_skill(root, '../outside', 'bad')
             with self.assertRaises(ValueError):
                 publish_new_skill(root, 'sample', '---\nname: wrong\ndescription: x\n---\nbody')
-            (root / 'sample').symlink_to(root, target_is_directory=True)
+
+    def test_reject_symlink(self):
+        with TemporaryDirectory() as path:
+            root = Path(path)
+            try:
+                (root / 'sample').symlink_to(root, target_is_directory=True)
+            except OSError:
+                self.skipTest("Creating symbolic links is not permitted on this host")
             with self.assertRaises(SkillPublicationConflict):
                 publish_new_skill(root, 'sample', '---\nname: sample\ndescription: x\n---\nbody')

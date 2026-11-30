@@ -160,6 +160,8 @@ def main(*, headless: bool = False):
         if desktop:
             desktop_env = {**worker_env, "MINI_WORKER_ID": "desktop", "MINI_DESKTOP_CONTROL": "1",
                            "MINI_WORKER_WORKSPACE_ROOT": str(desktop_workspace)}
+            # Starting the local service authorizes desktop Bash; an explicit setting still wins.
+            desktop_env.setdefault("MINI_DESKTOP_BASH", "1")
             children.append(subprocess.Popen([sys.executable, "-m", "workers.desktop"], cwd=root, env=desktop_env))
         for worker_id in ("cloud", "cloud-2", "cloud-3"):
             children.append(subprocess.Popen(
