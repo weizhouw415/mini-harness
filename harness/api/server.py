@@ -281,6 +281,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     # from disk on each request can mix a newly updated UI with an older server.
     web_media_types = {
         "index.html": "text/html",
+        "logo.svg": "image/svg+xml",
         "app.js": "text/javascript",
         "style.css": "text/css",
         "settings.css": "text/css",

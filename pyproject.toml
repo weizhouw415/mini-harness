@@ -26,7 +26,7 @@ mini-harness = "harness.cli:main"
 include = ["harness*", "workers*"]
 
 [tool.setuptools.package-data]
-"harness.api" = ["web/*.html", "web/*.css", "web/*.js", "web/*.txt"]
+"harness.api" = ["web/*.html", "web/*.css", "web/*.js", "web/*.svg", "web/*.txt"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

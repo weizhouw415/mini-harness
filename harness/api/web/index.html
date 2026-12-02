@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Mini Harness</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/logo.svg">
   <link rel="stylesheet" href="/ui/style.css">
   <link rel="stylesheet" href="/ui/markdown.css">
   <link rel="stylesheet" href="/ui/settings.css">
@@ -14,7 +15,7 @@
 </head>
 <body>
   <aside id="sidebar" aria-label="对话侧栏">
-    <a class="brand" href="/"><span class="mark" aria-hidden="true">⌘</span> Mini Harness</a>
+    <a class="brand" href="/"><img class="mark" src="/ui/logo.svg" width="32" height="32" alt="">Mini Harness</a>
     <button class="new" id="new" type="button">
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
       新建对话
@@ -50,7 +51,7 @@
     <div id="notice" role="alert" hidden></div>
     <section id="scroll" aria-label="任务与运行轨迹" tabindex="0">
       <div id="empty" class="empty">
-        <span class="mark hero-mark" aria-hidden="true">⌘</span>
+        <img class="mark hero-mark" src="/ui/logo.svg" width="58" height="58" alt="">
         <h1>今天想完成什么？</h1>
         <p>描述你的任务，Mini Harness 会在选定的 Worker 上执行。</p>
         <button id="example" type="button">
