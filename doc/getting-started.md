@@ -1,0 +1,96 @@
+# 安装与部署
+
+从仓库根目录执行命令。直接安装需要 Python 3.11 或更新版本。
+
+## macOS 桌面版
+
+在已登录的桌面打开终端，创建虚拟环境并安装。
+
+```bash
+harness_venv="$HOME/.mini-harness/venv"
+python3 -m venv "$harness_venv"
+source "$harness_venv/bin/activate"
+python -m pip install '.[desktop]'
+mini-harness local
+```
+
+如需把构建临时文件也留在用户目录，可以在激活虚拟环境后运行下面这段命令安装，再执行 `mini-harness local`。
+
+```bash
+export PYTHONPYCACHEPREFIX="$HOME/.mini-harness/cache/python"
+(
+  install_dir=$(mktemp -d "$HOME/.mini-harness/install.XXXXXX") || exit
+  trap 'rm -rf "$install_dir"' EXIT
+  cp -R pyproject.toml harness workers "$install_dir/" &&
+    python -m pip install "${install_dir}[desktop]"
+)
+```
+
+## Windows 桌面版
+
+在已登录的桌面打开 PowerShell。安装 Git for Windows 以使用默认的 Git Bash，也可[配置 WSL](workers.md#连接本地桌面)。
+
+```powershell
+py -3 -m venv "$env:USERPROFILE\.mini-harness\venv"
+& "$env:USERPROFILE\.mini-harness\venv\Scripts\python.exe" -m pip install '.[desktop]'
+& "$env:USERPROFILE\.mini-harness\venv\Scripts\mini-harness.exe" local
+```
+
+## 桌面权限与运行方式
+
+在 macOS 和 Windows 上，本地启动器会启动一个桌面 Worker 和三个浏览器 Worker，并默认启用桌面控制和 Bash（`MINI_DESKTOP_CONTROL=1`、`MINI_DESKTOP_BASH=1`）。设置 `MINI_DESKTOP_BASH=0` 可关闭桌面 Bash。
+
+操作 macOS 桌面需要为终端等启动应用授予屏幕录制与辅助功能权限。按 Ctrl+C 可停止服务和所有 Worker。 [桌面权限设置](workers.md#连接本地桌面)
+
+## 浏览器依赖
+
+本地启动器优先使用它检测到的 Chrome 安装，也可通过 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定浏览器。未安装 Chrome 时，可安装 Playwright 提供的 Chromium。让安装命令与启动器使用同一个浏览器缓存目录。
+
+```bash
+export PLAYWRIGHT_BROWSERS_PATH="$HOME/.mini-harness/cache/playwright"
+python -m playwright install chromium
+```
+
+在 Windows PowerShell 中使用 `$env:PLAYWRIGHT_BROWSERS_PATH = "$env:USERPROFILE\.mini-harness\cache\playwright"`，并用虚拟环境里的 `python.exe` 执行安装命令。
+
+## Linux 无桌面模式
+
+安装浏览器 Worker 依赖并按上一节准备 Chromium。Linux 上 `mini-harness local` 默认启动浏览器 Worker，`--headless` 可显式选择这一模式。
+
+```bash
+python3 -m venv "$HOME/.mini-harness/venv"
+source "$HOME/.mini-harness/venv/bin/activate"
+python -m pip install '.[cloud]'
+```
+
+完成浏览器安装后，运行 `mini-harness local --headless`。
+
+## Docker Compose
+
+Docker Compose 会启动三个独立的浏览器 Worker。将 [`.env.example`](../.env.example) 复制到 `~/.mini-harness/compose.env`，填入 API 和 Worker 密钥及支持 OpenAI Chat Completions 工具调用与图片输入的模型配置。
+
+```bash
+docker compose --env-file "$HOME/.mini-harness/compose.env" up --build
+```
+
+API 默认只监听宿主机的 `127.0.0.1:8000`。可在 `compose.env` 中设置 `HARNESS_PORT` 更换宿主机端口。CLI 连接方式见[使用指南](usage.md#命令行)。容器工作区和运行边界见 [Worker 指南](workers.md#浏览器-worker)。
+
+## 配置模型
+
+服务启动后，在 Web UI 的「设置」中填写供应商名称、OpenAI 兼容的 Base URL、模型名及服务需要的 API Key。可以保存多组供应商配置，每组配置多个模型并选择默认模型。 [本地 Web UI](http://127.0.0.1:8000/)
+
+可从 OpenAI 兼容的 `/models` 接口获取模型列表，也可手动填写。连通性验证会向所选模型发送一次简短请求，可能产生用量。启用供应商或更改默认模型后，使用默认配置的后续模型请求（包括进行中任务的下一次请求）使用该配置。飞书 `/model list` 可按会话选择已配置的具体模型。
+
+设置保存在 `HARNESS_DATA_DIR/model.json`。启动时优先读取已保存的配置，配置文件缺失时使用环境变量。已有的单模型配置会自动保留为一组供应商配置。
+
+## 本地数据与配置
+
+首次运行 `mini-harness local` 会创建 `~/.mini-harness/` 和所需目录，并在 `data/local.env` 中生成 API Token 和 Worker 密钥。后续启动会沿用文件，显式设置的 `HARNESS_API_TOKEN` 和 `HARNESS_WORKER_SECRET` 环境变量优先。
+
+会话数据库、上传文件、任务产物和配置默认保存在 `~/.mini-harness/data/`。可用 `HARNESS_DATA_DIR` 指定其他数据目录，启动器也从该目录读取 `local.env`。已有仓库内 `.harness/` 数据的用户可先停止服务，再将整个目录移到 `~/.mini-harness/data/`。如果目标目录已有数据，应先备份并选择要使用的目录。
+
+本地服务和 Worker 以 `~/.mini-harness/` 为进程工作目录，临时文件放在 `tmp/`。桌面和浏览器 Worker 的任务工作区分别位于 `workspaces/` 和 `browser-workspaces/`，可用 `MINI_WORKER_WORKSPACE_ROOT` 覆盖。Python、Playwright 和 pytest 缓存位于 `cache/` 下。
+
+## 更新与重启
+
+更新代码后需重启服务和 Worker 才会加载新版本。先处理正在运行、等待审批或暂停的任务，因为重启 Worker 会清理其运行工作区。

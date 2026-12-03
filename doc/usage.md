@@ -1,0 +1,42 @@
+# 使用指南
+
+## 网页对话
+
+侧栏按「网页对话」和「飞书对话」分别显示最多 100 个近期会话及其运行状态，通过 CLI 创建的会话列在「网页对话」中。点击「新建对话」会创建网页会话。网页会话在当前轮结束后可继续发送消息。
+助手回复支持 Markdown。每轮可展开运行轨迹和截图，也可以审批、恢复或取消当前运行。Enter 发送，Shift+Enter 换行。
+
+输入框下方默认使用「自动选择」，优先使用空闲的桌面 Worker，也可在桌面忙碌或离线时使用空闲的浏览器 Worker。可手动指定环境，或切回「自动选择」。审批卡和运行轨迹会显示操作目标。
+
+## 命令行
+
+在已安装 Mini Harness 的终端中设置 `HARNESS_API_TOKEN`。本地启动时可从 `~/.mini-harness/data/local.env` 读取该值，Compose 部署使用 `compose.env` 中的同名变量。如果服务使用其他地址或端口，同时设置 `HARNESS_URL`。
+
+```bash
+mini-harness workers
+mini-harness run '打开 https://example.com，截图并告诉我页面标题。' --wait
+mini-harness trace RUN_ID
+```
+
+CLI 自动选择优先使用桌面 Worker。服务尚未识别到启用了桌面控制的 Worker 时，才会自动选择浏览器 Worker。如果已知的桌面 Worker 都忙碌或离线，任务会暂停，待桌面可用后可用 `mini-harness resume RUN_ID` 继续。使用 `--worker WORKER_ID` 可指定节点，使用 `--session SESSION_ID` 可延续会话。已经绑定的 Run 需要原 Worker 和原工作区。如果 Worker 进程重启并丢失工作区，请启动新 Run。断线发生在操作发出之后时，轨迹会记录结果未知，Agent 可以先观察再决定下一步。用 `mini-harness cancel RUN_ID` 取消并释放节点。
+
+`mini-harness run` 默认使用自动审批，可用 `--approval-mode manual` 或 `--approval-mode allow` 切换模式。`--wait` 遇到待审批操作时会返回 Run ID 和操作详情。用 `mini-harness approve RUN_ID CALL_ID allow` 放行，或用 `deny` 拒绝。通过 `mini-harness status RUN_ID` 查看后续状态。
+
+## 审批模式
+
+输入框下方的审批模式可以在运行中切换。已经开始的工具操作会继续执行，正在等待审批和还未执行的操作按新模式判断。没有运行中的任务时，所选模式用于下一条消息。
+
+- **完全手动**需要确认每次工具调用。
+- **自动审批**直接放行日常终端命令和 Worker 支持的界面操作。识别到 `rm -rf`、磁盘格式化等高风险命令时等待确认。运行轨迹会记录审批理由。规则检查提交的命令，脚本内部的行为仍由 Worker 权限限制。
+- **完全允许**直接执行工具调用。Worker 自己的权限限制继续生效。
+
+## 上传附件与查看产物
+
+通过输入框旁的附件按钮选择文件。每轮可上传 8 个文件，单个文件最多 20 MiB，合计最多 40 MiB。原件保存在服务端，并在该轮开始时复制到 Worker 的 `uploads/` 目录。模型会收到原件路径，并在前几步收到支持格式的图像预览或文本摘要。
+
+Agent 可以通过 Bash 执行 `harness view`，主动查看工作区内的文件。例如用 Playwright 生成 `preview.png`，再执行 `harness view preview.png`，模型就可以检查实际渲染效果。`harness view --help` 列出页面、工作表、视频帧和图像裁剪等选项。用 `harness register <文件路径>` 将原件交付给用户。两条命令在 Bash 调用结束时读取文件，并沿用现有的 Bash 审批模式。
+
+每轮对话把运行产物分为交付文件和运行预览。点击产物、附件或轨迹截图可打开右侧文件面板，预览图片或文本并下载原件。产物卡片显示同一路径的最新版本，可在面板里切换历史版本。已登记文件随服务数据目录保留。PDF 预览需要 Poppler，SVG 渲染需要 `rsvg-convert`，Word 和 PowerPoint 的页面渲染需要在 Worker 上安装 LibreOffice，媒体预览需要 FFmpeg。模型视觉预览需要支持图像输入的 OpenAI 兼容模型。
+
+## 任务能力
+
+在「设置 → 任务能力」中可以分别启用或关闭文件预览（`view`）、文件交付（`register`）和界面操作（`computer_use`）。默认均启用，Bash 始终可用。全部关闭时，模型仅通过 Bash 执行任务。设置保存在 `HARNESS_DATA_DIR/capabilities.json`。每个任务开始时固定一份配置，暂停恢复时沿用。关闭能力时，需同时更新独立运行的 Worker 到支持能力开关的版本。
