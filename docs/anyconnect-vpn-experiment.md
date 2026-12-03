@@ -52,7 +52,7 @@ vpn_id='D9C4DC01-0CB0-426E-9E9C-721F3B396066'
 
 ## 5. 在 Mini Harness 中复验
 
-如果用 `mini-harness local` 启动服务，在当前无运行任务时停止本地实例，然后在已激活 Mini Harness 虚拟环境的同一个终端里启动。若你使用独立 Desktop Worker，在启动 `python -m workers.desktop` 的环境里设置同一个变量。 [桌面 Worker 配置](../README.md#连接本地桌面)
+如果用 `mini-harness local` 启动服务，在当前无运行任务时停止本地实例，然后在已激活 Mini Harness 虚拟环境的同一个终端里启动。若你使用独立 Desktop Worker，在启动 `python -m workers.desktop` 的环境里设置同一个变量。 [桌面 Worker 配置](../doc/workers.md#连接本地桌面)
 
 ```bash
 MINI_DESKTOP_BASH=1 mini-harness local
@@ -67,7 +67,7 @@ MINI_DESKTOP_BASH=1 mini-harness local
 | 核对登录结果 | 我已完成 AnyConnect 登录。请在本机桌面 Worker 查询同一条 VPN 的状态，只报告第一行。 |
 | 断开 | 在本机桌面 Worker 执行 `/usr/sbin/scutil --nc stop D9C4DC01-0CB0-426E-9E9C-721F3B396066` 一次，然后查询并报告 VPN 状态。 |
 
-如果 `scutil` 只能查状态，连接或断开任务可以让桌面 Worker 用 `harness computer` 在 AnyConnect 界面点击对应按钮。界面操作需要为启动 Worker 的应用授予 macOS 屏幕录制与辅助功能权限。 [Mini Harness 界面操作说明](../README.md#computer-cli)
+如果 `scutil` 只能查状态，连接或断开任务可以让桌面 Worker 用 `harness computer` 在 AnyConnect 界面点击对应按钮。界面操作需要为启动 Worker 的应用授予 macOS 屏幕录制与辅助功能权限。 [Mini Harness 界面操作说明](../doc/workers.md#computer-cli)
 
 ## 可选的快捷指令入口
 
