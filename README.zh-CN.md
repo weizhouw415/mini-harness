@@ -1,0 +1,63 @@
+<p align="center">
+  <img src="harness/api/web/logo.svg" width="88" height="88" alt="Mini Harness 标志">
+</p>
+<h1 align="center">Mini Harness</h1>
+<p align="center">用一个 Bash 工具驱动桌面与浏览器的轻量 Agent 运行时。</p>
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong>
+</p>
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#运行流程">运行流程</a> ·
+  <a href="#文档">文档</a>
+</p>
+
+## 快速开始
+
+在 macOS 上使用 Python 3.11+，从仓库根目录运行。
+
+```bash
+harness_venv="$HOME/.mini-harness/venv"
+python3 -m venv "$harness_venv"
+source "$harness_venv/bin/activate"
+python -m pip install '.[desktop]'
+mini-harness local
+```
+
+启动器会启用本机桌面控制和 Bash。在「设置」中配置 OpenAI 兼容的模型后，就可以发送任务。 [本地 Web UI](http://127.0.0.1:8000/)
+
+其他平台的启动步骤、浏览器依赖和 macOS 桌面权限都在部署指南里。 [安装与部署](doc/getting-started.md)
+
+## 运行流程
+
+```mermaid
+%%{init: {"flowchart": {"rankSpacing": 30, "nodeSpacing": 24, "padding": 10}}}%%
+flowchart TD
+    accTitle: Mini Harness 任务运行流程
+    accDescr: Agent 接收任务，通过 Bash 工具调度 Worker，根据返回的观察结果继续执行或交付。
+    Entry["Web UI · CLI · 飞书"] <-->|任务 / 回复| Agent["Agent Loop"]
+    Agent -->|调用| Bash["Bash 工具"]
+    Bash -->|审批后调度| Worker["Worker<br/>桌面 / Chromium"]
+    Worker -.->|输出 / 截图| Agent
+
+    classDef entry fill:#f5f3ff,stroke:#a89ae9,color:#30246a
+    classDef agent fill:#5441c5,stroke:#4431aa,color:#ffffff
+    classDef worker fill:#e9fbf4,stroke:#60b69a,color:#175642
+    class Entry,Bash entry
+    class Agent agent
+    class Worker worker
+```
+
+同一个 Run 绑定一个 Worker 和工作区。Agent 可通过 `harness computer` 操作界面、`harness view` 检查产物、`harness register` 交付文件。
+
+## 文档
+
+| 主题 | 内容 |
+| --- | --- |
+| [安装与部署](doc/getting-started.md) | 桌面版、无桌面模式、Docker 与模型配置 |
+| [使用指南](doc/usage.md) | Web UI、命令行、任务审批与文件产物 |
+| [Worker 指南](doc/workers.md) | 连接桌面、浏览器工作区与 Computer CLI |
+| [飞书 IM 接入](doc/feishu.md) | 扫码创建、手动接入、单聊指令与附件 |
+| [运行架构](doc/architecture.md) | 单工具架构、模型请求与会话 |
+| [Skills 与记忆](doc/skills-and-memory.md) | 技能复用、记忆设置与管理命令 |
+| [API 与端到端验收](doc/api-and-testing.md) | 鉴权、Run 与文件接口、测试环境 |
