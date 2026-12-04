@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -332,7 +333,8 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             import qrcode  # noqa: F401
         except ImportError:
             self.skipTest("Feishu registration dependencies are optional")
-        confirmed = asyncio.Event()
+        # The registration flow runs in its own thread; signal it thread-safely.
+        confirmed = threading.Event()
         verification_url = "https://open.feishu.cn/page/launcher?test=1"
 
         async def register(**options):
@@ -340,7 +342,7 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("im:resource", options["addons"]["scopes"]["tenant"])
             self.assertIn("im:message:readonly", options["addons"]["scopes"]["tenant"])
             options["on_qr_code"]({"url": verification_url, "expire_in": 3600})
-            await confirmed.wait()
+            await asyncio.to_thread(confirmed.wait)
             return {"client_id": "cli_scanned", "client_secret": APP_SECRET, "user_info": {"open_id": "ou_scanner"}}
 
         app = self.app()
