@@ -1,6 +1,7 @@
 """Start the local server and its desktop and cloud browser workers."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -83,6 +84,85 @@ def _ensure_feishu_dependencies(env: dict[str, str]):
         raise SystemExit("Could not install Feishu dependencies. Check your Python environment and package index.") from error
 
 
+_HARNESS_COMMAND = re.compile(r"harness\.cli (local|serve)|workers\.(desktop|cloud)")
+
+
+def _port_available() -> bool:
+    with socket.socket() as probe:
+        if sys.platform != "win32":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", 8000))
+        except OSError:
+            return False
+    return True
+
+
+def _command_line(pid: int) -> str:
+    if sys.platform == "win32":
+        query = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
+        result = subprocess.run(["powershell", "-NoProfile", "-Command", query],
+                                capture_output=True, text=True)
+    else:
+        result = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True)
+    return result.stdout
+
+
+def _retire_stale_instance(pidfile: Path) -> None:
+    """Stop a previous instance recorded in the pidfile that still holds the port.
+
+    Process-tree stops (Task Scheduler on Windows, crashed parents elsewhere)
+    can leave the server and workers behind; only PIDs we recorded ourselves
+    are touched, and only while their command line still matches mini-harness.
+    """
+    try:
+        pids = json.loads(pidfile.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return
+    if not isinstance(pids, list) or not all(type(pid) is int for pid in pids):
+        return
+    for pid in pids:
+        if pid == os.getpid() or not _HARNESS_COMMAND.search(_command_line(pid)):
+            continue  # Dead, or the PID now belongs to an unrelated process.
+        if sys.platform == "win32":
+            # /T walks real parentage, reaching children that escape job objects.
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+        else:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not _port_available():
+        time.sleep(0.25)
+    if not _port_available() and sys.platform != "win32":
+        for pid in pids:
+            if not _HARNESS_COMMAND.search(_command_line(pid)):
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not _port_available():
+            time.sleep(0.25)
+
+
+def _write_pidfile(pidfile: Path, pids: list[int]) -> None:
+    pending = pidfile.with_name(pidfile.name + ".tmp")
+    pending.write_text(json.dumps(pids), encoding="utf-8")
+    pending.replace(pidfile)
+
+
+def _remove_pidfile(pidfile: Path) -> None:
+    try:
+        pids = json.loads(pidfile.read_text(encoding="utf-8"))
+        if pids[0] == os.getpid():
+            pidfile.unlink()
+    except (FileNotFoundError, ValueError, IndexError, TypeError):
+        pass
+
+
 def _chrome_executable(env: dict[str, str]) -> str | None:
     if sys.platform == "darwin":
         candidates = [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
@@ -98,13 +178,11 @@ def main(*, headless: bool = False):
     root = runtime_home().resolve()
     data_dir = data_directory().resolve()
     env = os.environ.copy()
-    with socket.socket() as probe:
-        if os.name == "posix":
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            probe.bind(("127.0.0.1", 8000))
-        except OSError as error:
-            raise SystemExit("Port 8000 is unavailable. Stop the existing local server first.") from error
+    pidfile = data_dir / "local.pid"
+    if not _port_available():
+        _retire_stale_instance(pidfile)
+        if not _port_available():
+            raise SystemExit("Port 8000 is unavailable. Stop the existing local server first.")
 
     skills_dir = Path(env.get("HARNESS_SKILLS_DIR") or data_dir / "skills").expanduser().resolve()
     workspace_override = env.get("MINI_WORKER_WORKSPACE_ROOT")
@@ -167,6 +245,7 @@ def main(*, headless: bool = False):
             children.append(subprocess.Popen(
                 [sys.executable, "-m", "workers.cloud"], cwd=root, env={**browser_env, "MINI_WORKER_ID": worker_id},
             ))
+        _write_pidfile(pidfile, [os.getpid(), *(child.pid for child in children)])
         print("Mini Harness is starting at http://127.0.0.1:8000/ (Ctrl+C to stop)", flush=True)
         while not stopping:
             for child in children:
@@ -183,6 +262,7 @@ def main(*, headless: bool = False):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
+        _remove_pidfile(pidfile)
 
 
 if __name__ == "__main__":

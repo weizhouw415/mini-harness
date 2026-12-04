@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from base64 import b64encode
+from functools import partial
 from io import BytesIO
 from typing import Literal
 from urllib.parse import urlsplit
@@ -50,14 +52,74 @@ class FeishuRegistration:
     def _finish(self, status: str, **details):
         self.state = {"id": self.state["id"], "mode": self.state["mode"], "status": status, **details}
 
+    @staticmethod
+    async def _scan(aregister_app, options: dict, show_code, check_brand, loop: asyncio.AbstractEventLoop) -> dict:
+        # The SDK builds a fresh TLS context (loading the CA bundle) on every
+        # poll. That synchronous work can stall for seconds — e.g. antivirus
+        # scanning the read on Windows — and would freeze every API request if
+        # it ran on the server's event loop, so give the flow its own thread.
+        box: dict = {}
+        lock = threading.Lock()
+        cancelled = threading.Event()
+        finished = asyncio.Event()
+
+        def run():
+            worker = None
+            try:
+                worker = asyncio.new_event_loop()
+                asyncio.set_event_loop(worker)
+                task = worker.create_task(aregister_app(
+                    on_qr_code=show_code, on_status_change=check_brand,
+                    source="mini-harness", **options))
+                with lock:
+                    box["worker"], box["task"] = worker, task
+                if cancelled.is_set():
+                    task.cancel()
+                box["result"] = worker.run_until_complete(task)
+            except BaseException as error:
+                box["error"] = error
+            finally:
+                if worker is not None:
+                    worker.close()
+                asyncio.set_event_loop(None)
+                loop.call_soon_threadsafe(finished.set)
+
+        thread = threading.Thread(target=run, name="feishu-registration", daemon=True)
+        thread.start()
+        try:
+            await finished.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            with lock:
+                worker, task = box.get("worker"), box.get("task")
+            if worker is not None:
+                try:
+                    worker.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    pass  # The worker loop already closed; the flow has ended.
+            await asyncio.shield(asyncio.to_thread(thread.join))
+            raise
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
+    @staticmethod
+    def _import_sdk():
+        import qrcode
+        from lark_oapi import aregister_app
+        from lark_oapi.scene.registration.errors import AppAccessDeniedError, AppExpiredError
+        return qrcode, aregister_app, AppAccessDeniedError, AppExpiredError
+
     async def _register(self, previous: FeishuSettings, mode: RegistrationMode):
         try:
-            import qrcode
-            from lark_oapi import aregister_app
-            from lark_oapi.scene.registration.errors import AppAccessDeniedError, AppExpiredError
+            # Importing the SDK can take seconds (antivirus scanning its many
+            # modules on Windows); keep it off the API event loop too.
+            qrcode, aregister_app, AppAccessDeniedError, AppExpiredError = await asyncio.to_thread(self._import_sdk)
         except ImportError:
             self._finish("error", error="缺少飞书扫码依赖。请使用 mini-harness local 重新启动，或重新安装 mini-harness。")
             return
+
+        loop = asyncio.get_running_loop()
 
         def show_code(info: dict):
             url = info["url"]
@@ -66,7 +128,8 @@ class FeishuRegistration:
                 raise ValueError("Unexpected Feishu registration URL")
             image = BytesIO()
             qrcode.make(url).save(image, format="PNG")
-            self._finish("waiting", qr_png=b64encode(image.getvalue()).decode("ascii"), url=url)
+            code = b64encode(image.getvalue()).decode("ascii")
+            loop.call_soon_threadsafe(partial(self._finish, "waiting", qr_png=code, url=url))
 
         def check_brand(info: dict):
             if info.get("status") == "domain_switched":
@@ -90,12 +153,7 @@ class FeishuRegistration:
                             "callbacks": {"items": ["card.action.trigger"]},
                         },
                     }
-                result = await aregister_app(
-                    on_qr_code=show_code,
-                    on_status_change=check_brand,
-                    source="mini-harness",
-                    **options,
-                )
+                result = await self._scan(aregister_app, options, show_code, check_brand, loop)
             user = result.get("user_info") or {}
             if user.get("tenant_brand") == "lark":
                 raise UnsupportedTenant
