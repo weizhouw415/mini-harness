@@ -54,11 +54,12 @@ class FakeFeishuTransport:
         if message_id in self.recalled:
             raise FeishuReplyUnavailable("原消息已撤回")
         self.replies.append((message_id, text, uuid))
-        self.activity.append(("card" if card and card.get("config") else "reply", message_id, text))
+        is_progress = card is not None and card.get("config", {}).get("update_multi")
+        self.activity.append(("card" if is_progress else "reply", message_id, text))
         reply_id = f"om_{uuid}"
         if card:
             self.cards.append((message_id, card["body"]["elements"]))
-            if card.get("config", {}).get("update_multi"):
+            if is_progress:
                 self.progress_cards.append((reply_id, card))
         return reply_id
 
@@ -555,7 +556,7 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             await eventually(lambda: expected <= {(mid, text) for mid, text, _ in transport.replies}, timeout=8)
             await eventually(lambda: not transport.typing, timeout=8)
             first_cards = [elements[0] for mid, elements in transport.cards if mid == "om_first"]
-            self.assertEqual(first_cards[-1], {"tag": "markdown", "content": "首条回复"})
+            self.assertEqual(first_cards[-1], {"tag": "markdown", "content": "首条回复", "text_size": "reply_body"})
             records = await runs()
             self.assertCountEqual([run["task"] for run in records], ["第一条消息", "第二条消息", "另一位用户"])
             sessions = {run["task"]: run["session_id"] for run in records}

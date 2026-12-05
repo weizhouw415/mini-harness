@@ -50,8 +50,15 @@ TASK_STATES = {
 }
 
 
-def markdown_card(text: str, buttons: list[dict] | None = None) -> dict:
-    return {"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": text}, *(buttons or [])]}}
+def markdown_card(text: str, buttons: list[dict] | None = None, *, reply_body: bool = False) -> dict:
+    markdown = {"tag": "markdown", "content": text}
+    card = {"schema": "2.0", "body": {"elements": [markdown, *(buttons or [])]}}
+    if reply_body:
+        markdown["text_size"] = "reply_body"
+        card["config"] = {"style": {"text_size": {
+            "reply_body": {"default": "heading", "pc": "normal", "mobile": "heading"},
+        }}}
+    return card
 
 
 def approval_code(run_id: str, call_id: str) -> str:
@@ -936,7 +943,9 @@ class FeishuService:
         for index in range(sent, len(parts)):
             reply_id = uuid5(NAMESPACE_URL, f"mini-harness/feishu/{run_id}/{key}/{index}").hex
             try:
-                content = cards[index] if cards is not None else (markdown_card(parts[index]) if markdown else None)
+                content = cards[index] if cards is not None else (
+                    markdown_card(parts[index], reply_body=True) if markdown else None
+                )
                 await transport.reply(item["message_id"], parts[index], reply_id, card=content)
             except FeishuReplyUnavailable:
                 # A recalled or deleted source message cannot receive more replies.
