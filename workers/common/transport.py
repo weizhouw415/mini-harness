@@ -19,6 +19,7 @@ from harness.execution.protocol import (
     ARTIFACT_CHUNK_BYTES,
     HANDSHAKE_TIMEOUT,
     IMAGE_TYPES,
+    MAX_BASH_TIMEOUT,
     MAX_BROWSER_VIEWERS,
     MAX_CALLS_PER_RUN,
     MAX_IMAGE_BYTES,
@@ -152,8 +153,8 @@ class _Runtime:
                 timeout = params.get("timeout")
                 if not isinstance(command, str) or not command.strip():
                     raise ValueError("Bash requires a command")
-                if type(timeout) is not int or not 1 <= timeout <= 3600:
-                    raise ValueError("Bash timeout must be between 1 and 3600 seconds")
+                if type(timeout) is not int or not 1 <= timeout <= MAX_BASH_TIMEOUT:
+                    raise ValueError(f"Bash timeout must be between 1 and {MAX_BASH_TIMEOUT} seconds")
                 cli_capabilities = params.get("cli_capabilities")
                 if cli_capabilities is not None and (
                     not isinstance(cli_capabilities, dict)

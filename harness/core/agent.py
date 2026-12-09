@@ -16,6 +16,7 @@ from harness.core.llm import (
 )
 from harness.core.multimodal import artifact_block, has_visual_result, persist_content
 from harness.execution.computer_cli import BROWSER_HELP, COMPUTER_HELP, parse_computer_command
+from harness.execution.protocol import MAX_BASH_TIMEOUT
 from harness.execution.router import (
     WorkerCallError, WorkerConnection, WorkerDisconnected, WorkerManager, WorkerUnavailable, desktop_workspace_id,
 )
@@ -250,7 +251,8 @@ class Agent:
     async def _complete_turn(self, run_id: str, messages: list[dict], cli_capabilities: dict | None = None, *,
                              llm: LLM | None = None):
         events = self.store.events(run_id, include_deltas=False)
-        tools = build_tools(cli_capabilities, image_input_supported=not image_input_unavailable(events))
+        tools = build_tools(cli_capabilities, image_input_supported=not image_input_unavailable(events),
+                            max_tool_seconds=self.settings.max_tool_seconds if self.settings else MAX_BASH_TIMEOUT)
         llm = self.llm if llm is None else llm
         stream_complete = getattr(llm, "stream_complete", None)
         retries = ModelRetries()
@@ -547,11 +549,12 @@ class Agent:
             raise ValueError("Tool arguments must be a JSON object.")
         if call["name"] == "bash":
             command = args.get("command")
-            timeout = args.get("timeout", min(DEFAULT_BASH_TIMEOUT, self.settings.max_tool_seconds))
+            timeout_limit = min(self.settings.max_tool_seconds, MAX_BASH_TIMEOUT)
+            timeout = args.get("timeout", min(DEFAULT_BASH_TIMEOUT, timeout_limit))
             if set(args) - {"command", "timeout"} or not isinstance(command, str) or not command.strip():
                 raise ValueError("bash requires a nonempty command string and optional timeout.")
-            if type(timeout) is not int or not 1 <= timeout <= self.settings.max_tool_seconds:
-                raise ValueError(f"bash timeout must be 1–{self.settings.max_tool_seconds} seconds.")
+            if type(timeout) is not int or not 1 <= timeout <= timeout_limit:
+                raise ValueError(f"bash timeout must be 1–{timeout_limit} seconds.")
             return {"command": command, "timeout": timeout}
         if call["name"] != "computer_use":
             raise ValueError("Unknown tool.")

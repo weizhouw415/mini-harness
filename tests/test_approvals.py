@@ -245,7 +245,7 @@ class BashApprovalTest(unittest.IsolatedAsyncioTestCase):
     def test_tool_arguments_validate_gesture_fields_and_keep_the_reviewed_timeout(self):
         agent = Agent(Settings(), None, None, None)
         bash = {"name": "bash", "arguments": '{"command": "pwd"}'}
-        self.assertEqual(agent._arguments(bash), {"command": "pwd", "timeout": 120})
+        self.assertEqual(agent._arguments(bash), {"command": "pwd", "timeout": 3600})
         old_request = {"arguments": {"command": "pwd", "timeout": 30}}
         self.assertEqual(agent._arguments(bash, old_request), old_request["arguments"])
         capped_agent = Agent(Settings(max_tool_seconds=60), None, None, None)
