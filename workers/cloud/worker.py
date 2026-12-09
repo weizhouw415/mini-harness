@@ -39,7 +39,7 @@ class WorkerBackend:
         return {
             "environment": "cloud-browser", "desktop": False, "bash": True,
             "safe_bash_path": True, "artifact_workspace": True,
-            "cli_capability_toggles": True, "browser_view": True,
+            "cli_capability_toggles": True, "browser_view": True, "browser_stream": True,
             "computer": True, "computer_cli": True, "download": True, "upload": True, "actions": list(BROWSER_ACTIONS),
             "computer_targets": {"browser": list(BROWSER_ACTIONS)},
         }
@@ -132,6 +132,20 @@ class WorkerBackend:
             return {}
         async with run.lock:
             return await self._browser.frame(run.browser_session)
+
+    async def browser_frames(self, run_id: str):
+        run = self._runs.get(run_id)
+        while run is not None and not run.closed:
+            page = run.browser_session.page
+            if page is None or page.is_closed():
+                await asyncio.sleep(0.1)
+                continue
+            async with self._browser.screencast(page) as frames:
+                while not run.closed and run.browser_session.page is page and not page.is_closed():
+                    try:
+                        yield await asyncio.wait_for(frames.get(), 1)
+                    except TimeoutError:
+                        continue
 
     async def close_run(self, run_id: str) -> None:
         run = self._runs.get(run_id)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import tempfile
@@ -162,6 +163,29 @@ class BrowserController:
         if page is None or page.is_closed():
             return {}
         return {"image": await page.screenshot(type="jpeg", quality=75, timeout=3_000), "mime_type": "image/jpeg"}
+
+    @staticmethod
+    @contextlib.asynccontextmanager
+    async def screencast(page: Page):
+        from playwright.async_api import Error
+
+        cdp = await page.context.new_cdp_session(page)
+        frames: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+
+        async def receive(frame: dict) -> None:
+            if frames.full():
+                frames.get_nowait()
+            frames.put_nowait(frame["data"])
+            with contextlib.suppress(Error):
+                await cdp.send("Page.screencastFrameAck", {"sessionId": frame["sessionId"]})
+
+        cdp.on("Page.screencastFrame", receive)
+        try:
+            await cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 72, "maxWidth": 1280, "maxHeight": 720})
+            yield frames
+        finally:
+            with contextlib.suppress(Error):
+                await cdp.detach()
 
     @staticmethod
     async def close_session(session: BrowserSession) -> None:
