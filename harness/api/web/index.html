@@ -47,7 +47,7 @@
         <strong id="title">新对话</strong>
       </div>
       <div class="conversation-actions">
-        <button id="open-browser" type="button" aria-controls="browser-panel" aria-expanded="false" hidden>实时预览</button>
+        <button id="open-workspace" type="button" aria-controls="workspace-panel" aria-expanded="false" hidden>任务工作区</button>
         <span id="status" role="status"></span>
       </div>
     </header>
@@ -125,49 +125,45 @@
     </form>
   </main>
   <div id="side-panel-scrim" aria-hidden="true" hidden></div>
-  <aside id="browser-panel" aria-labelledby="browser-panel-title" hidden>
+  <aside id="workspace-panel" aria-labelledby="workspace-title" hidden>
     <header class="file-panel-toolbar">
-      <h2 class="file-panel-label" id="browser-panel-title">内置浏览器 · 实时预览</h2>
+      <h2 class="file-panel-label" id="workspace-title">任务工作区</h2>
       <div class="file-panel-actions">
-        <button id="close-browser" type="button" aria-label="关闭浏览器面板" title="关闭浏览器面板">
+        <button id="close-workspace" type="button" aria-label="关闭任务工作区" title="关闭任务工作区">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
         </button>
       </div>
     </header>
-    <div class="browser-panel-body">
-      <p id="browser-frame-status" role="status"></p>
-      <img id="browser-frame" alt="内置浏览器的页面画面" hidden>
-    </div>
-  </aside>
-  <aside id="file-panel" aria-labelledby="file-panel-title" hidden>
-    <header class="file-panel-toolbar">
-      <div class="file-panel-label">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M15 5v14"/></svg>
-        文件预览
-      </div>
-      <div class="file-panel-actions">
-        <button id="download-file" type="button" aria-label="下载文件" title="下载文件">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-4-4 4 4 4-4M5 16v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3"/></svg>
-          <span>下载</span>
-        </button>
-        <button id="close-file" type="button" aria-label="关闭预览" title="关闭预览">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
-        </button>
-      </div>
-    </header>
-    <div class="file-panel-heading">
-      <div>
-        <h2 id="file-panel-title"></h2>
-        <p id="file-panel-meta"></p>
-      </div>
-      <label id="file-version-control" hidden>
-        <span>版本</span>
-        <select id="file-version"></select>
-      </label>
-    </div>
-    <div class="file-panel-body" tabindex="0" role="region" aria-label="文件内容">
-      <p class="file-error" id="file-download-error" role="alert" hidden></p>
-      <div id="file-preview" aria-live="polite"></div>
+    <div class="workspace-content">
+      <section id="browser-panel" class="browser-panel-body" aria-labelledby="workspace-browser-title">
+        <h3 class="workspace-section-title" id="workspace-browser-title">实时浏览器</h3>
+        <p id="browser-frame-status" role="status"></p>
+        <img id="browser-frame" alt="内置浏览器的页面画面" hidden>
+      </section>
+      <section id="file-panel" aria-labelledby="workspace-files-title">
+        <h3 class="workspace-section-title" id="workspace-files-title" tabindex="-1">产物</h3>
+        <div id="workspace-file-detail" hidden>
+          <div class="file-panel-heading">
+            <div>
+              <button id="back-to-files" type="button">关闭文件预览</button>
+              <h4 id="file-panel-title"></h4>
+              <p id="file-panel-meta"></p>
+            </div>
+            <div class="file-panel-actions">
+              <label id="file-version-control" hidden>
+                <span>版本</span>
+                <select id="file-version"></select>
+              </label>
+              <button id="download-file" type="button">下载</button>
+            </div>
+          </div>
+          <div class="file-panel-body" tabindex="0" role="region" aria-label="文件内容">
+            <p class="file-error" id="file-download-error" role="alert" hidden></p>
+            <div id="file-preview" aria-live="polite"></div>
+          </div>
+        </div>
+        <div id="workspace-library"></div>
+      </section>
     </div>
   </aside>
   <dialog id="model-dialog" class="settings-dialog" aria-labelledby="model-dialog-title">

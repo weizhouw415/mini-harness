@@ -41,6 +41,7 @@ def test_first_launch_initializes_runtime_and_reuses_credentials(tmp_path):
             env = call.kwargs["env"]
             assert env["MINI_WORKER_WORKSPACE_ROOT"] == str(root / "browser-workspaces")
             assert env["MINI_WORKER_SECRET"] == credentials["HARNESS_WORKER_SECRET"]
+            assert "MINI_CLOUD_BROWSER_EXECUTABLE" not in env
             assert "HARNESS_API_TOKEN" not in env
 
         popen.reset_mock()

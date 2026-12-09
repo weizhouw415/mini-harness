@@ -16,6 +16,13 @@ def artifact_block(file: dict, kind: str) -> dict:
     }
 
 
+def has_visual_result(result: dict) -> bool:
+    content = result.get("content")
+    return (isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") == "image" for block in content
+    )) or bool(result.get("artifact") and result.get("mime_type") in RASTER_MIME)
+
+
 def persist_content(store: RunStore, run_id: str, blocks: list, *, preview_prefix: str = "previews") -> list[dict]:
     content = []
     for block in blocks[:32]:

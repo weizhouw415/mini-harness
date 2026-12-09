@@ -10,9 +10,11 @@ from harness.artifacts.files import MAX_PREVIEWS
 from harness.artifacts.preview import preview
 from harness.config import Settings
 from harness.core.approval import ApprovalDecision, decide_approval
-from harness.core.context import DEFAULT_BASH_TIMEOUT, build_messages, build_tools
-from harness.core.llm import LLM, ModelError, ModelRetries, OpenAICompatible, TransientModelError, llm_for_provider
-from harness.core.multimodal import artifact_block, persist_content
+from harness.core.context import DEFAULT_BASH_TIMEOUT, build_messages, build_tools, image_input_unavailable
+from harness.core.llm import (
+    LLM, ModelError, ModelRetries, OpenAICompatible, TransientModelError, UnsupportedImageInput, llm_for_provider,
+)
+from harness.core.multimodal import artifact_block, has_visual_result, persist_content
 from harness.execution.computer_cli import BROWSER_HELP, COMPUTER_HELP, parse_computer_command
 from harness.execution.router import (
     WorkerCallError, WorkerConnection, WorkerDisconnected, WorkerManager, WorkerUnavailable, desktop_workspace_id,
@@ -231,11 +233,24 @@ class Agent:
                                       cli_capabilities=enabled, memories=memories,
                                       memory_enabled=bool(self.memory_config and self.memory_config.values["enabled"]),
                                       working_checkpoint=checkpoint, skill_directory=skill_directory)
-            await self._complete_turn(run_id, messages, enabled, llm=llm)
+            try:
+                await self._complete_turn(run_id, messages, enabled, llm=llm)
+            except UnsupportedImageInput:
+                if image_input_unavailable(events):
+                    raise
+                results = {event["data"]["call_id"]: event["data"]["result"] for event in events
+                           if event["type"] == "tool_result"}
+                calls = turns[-1]["calls"] if turns else []
+                rejected_calls = [call["call_id"] for call in calls
+                                  if has_visual_result(results.get(call["call_id"], {}))]
+                self.store.event(run_id, "model_compatibility", {
+                    "image_input": "unsupported", "call_ids": rejected_calls,
+                })
 
     async def _complete_turn(self, run_id: str, messages: list[dict], cli_capabilities: dict | None = None, *,
                              llm: LLM | None = None):
-        tools = build_tools(cli_capabilities)
+        events = self.store.events(run_id, include_deltas=False)
+        tools = build_tools(cli_capabilities, image_input_supported=not image_input_unavailable(events))
         llm = self.llm if llm is None else llm
         stream_complete = getattr(llm, "stream_complete", None)
         retries = ModelRetries()

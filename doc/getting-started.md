@@ -44,7 +44,7 @@ py -3 -m venv "$env:USERPROFILE\.mini-harness\venv"
 
 ## 浏览器依赖
 
-本地启动器优先使用它检测到的 Chrome 安装，也可通过 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定浏览器。未安装 Chrome 时，可安装 Playwright 提供的 Chromium。让安装命令与启动器使用同一个浏览器缓存目录。
+本地启动器默认使用 Playwright 提供的独立 Chromium。首次使用前运行以下命令安装浏览器，并让安装命令与启动器使用同一个浏览器缓存目录。也可通过 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定其他浏览器。
 
 ```bash
 export PLAYWRIGHT_BROWSERS_PATH="$HOME/.mini-harness/cache/playwright"

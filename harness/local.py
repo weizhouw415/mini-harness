@@ -83,17 +83,6 @@ def _ensure_feishu_dependencies(env: dict[str, str]):
         raise SystemExit("Could not install Feishu dependencies. Check your Python environment and package index.") from error
 
 
-def _chrome_executable(env: dict[str, str]) -> str | None:
-    if sys.platform == "darwin":
-        candidates = [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
-    elif sys.platform == "win32":
-        candidates = [Path(env[key]) / "Google" / "Chrome" / "Application" / "chrome.exe"
-                      for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if env.get(key)]
-    else:
-        candidates = []
-    return next((str(path) for path in candidates if path.is_file()), None)
-
-
 def main(*, headless: bool = False):
     root = runtime_home().resolve()
     data_dir = data_directory().resolve()
@@ -137,9 +126,6 @@ def main(*, headless: bool = False):
     worker_env.pop("HARNESS_API_TOKEN", None)
     browser_env = worker_env.copy()
     browser_env["MINI_WORKER_WORKSPACE_ROOT"] = str(browser_workspace)
-    if not browser_env.get("MINI_CLOUD_BROWSER_EXECUTABLE"):
-        if chrome := _chrome_executable(browser_env):
-            browser_env["MINI_CLOUD_BROWSER_EXECUTABLE"] = chrome
     if desktop:
         browser_env.setdefault("MINI_CLOUD_CHROMIUM_SANDBOX", "1")
     children = []
