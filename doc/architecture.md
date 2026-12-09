@@ -8,7 +8,7 @@ Mini Harness 采用单工具架构。一个 Agent Loop 统一推理、执行和�
 - **Skills 沉淀可复用的能力。** Agent 将有效的流程和脚本保存到技能库，后续任务可以直接查找和复用。
 - **Harness 是稳定的运行时。** 运行时负责绑定 Worker、审批、工作区、事件记录和恢复。新能力可以通过 CLI、Skill 或脚本扩展，模型接口和 Agent Loop 保持稳定。
 
-同一次 Run 的浏览器、Bash 命令和任务文件共享一个工作区。涉及本机界面时，Harness 会另外连接桌面环境。SQLite 保存环境绑定、审批、工具轨迹和恢复状态。浏览器面板定时从 Run 的 Chromium 会话获取画面。Bash 命令可指定 `timeout`，默认 120 秒，并受 `HARNESS_MAX_TOOL_SECONDS` 上限约束。
+同一次 Run 的浏览器、Bash 命令和任务文件共享一个工作区。涉及本机界面时，Harness 会另外连接桌面环境。SQLite 保存环境绑定、审批、工具轨迹和恢复状态。浏览器面板订阅 Run 的 Chromium 投屏，实时帧只在连接中传输。Bash 命令可指定 `timeout`，默认 120 秒，并受 `HARNESS_MAX_TOOL_SECONDS` 上限约束。
 
 ## 模型与会话
 

@@ -15,7 +15,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from harness.artifacts.files import MAX_FILE_BYTES, MAX_UPLOADS, file_name
@@ -25,7 +25,7 @@ from harness.channels.feishu_transport import FeishuTransport
 from harness.config import CapabilityConfig, MemoryConfig, ModelConfig, Settings
 from harness.core.agent import Agent, TERMINAL_STATUSES
 from harness.core.llm import ModelError, OpenAICompatible
-from harness.execution.router import WorkerManager, WorkerTarget, desktop_workspace_id
+from harness.execution.router import WorkerManager, WorkerTarget, WorkerUnavailable, desktop_workspace_id
 from harness.skills.migration import migrate_skill_catalog
 from harness.storage.sqlite import Conflict, NotFound, RunStore, SessionChannel
 from harness.memory.store import MemoryStore
@@ -597,6 +597,41 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     @app.get("/v1/runs/{run_id}", dependencies=control)
     async def get_run(run_id: str):
         return store.get(run_id, include_files=True)
+
+    @app.get("/v1/runs/{run_id}/browser/stream", dependencies=control)
+    async def browser_stream(run_id: str):
+        store.get(run_id)
+
+        async def events():
+            loop = asyncio.get_running_loop()
+            while (run := store.get(run_id))["status"] not in TERMINAL_STATUSES:
+                if run["worker_id"]:
+                    try:
+                        async with workers.watch_browser(run["worker_id"], run_id) as frames:
+                            check_status_at = loop.time()
+                            while True:
+                                if loop.time() >= check_status_at:
+                                    if store.get(run_id)["status"] in TERMINAL_STATUSES:
+                                        yield b"event: end\ndata: done\n\n"
+                                        return
+                                    check_status_at = loop.time() + 0.5
+                                try:
+                                    frame = await asyncio.wait_for(frames.get(), 1)
+                                except TimeoutError:
+                                    yield b": keepalive\n\n"
+                                    continue
+                                if frame is None:
+                                    break
+                                yield f"data: {frame}\n\n".encode("ascii")
+                    except WorkerUnavailable:
+                        pass
+                yield b": waiting for browser\n\n"
+                await asyncio.sleep(0.5)
+            yield b"event: end\ndata: done\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream", headers={
+            "Cache-Control": "no-store", "X-Accel-Buffering": "no",
+        })
 
     @app.get("/v1/runs/{run_id}/browser", dependencies=control)
     async def browser_view(run_id: str):

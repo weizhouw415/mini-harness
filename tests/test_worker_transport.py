@@ -58,6 +58,32 @@ class WorkerRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await self.manager.acquire(None, "run-1", "ws-1"), browser)
         disabled.request.assert_not_awaited()
 
+    async def test_live_preview_drops_stale_frames_and_unsubscribes(self):
+        socket = SimpleNamespace(send_text=AsyncMock())
+        worker = WorkerConnection("cloud", {"environment": "cloud-browser", "browser_stream": True}, socket)
+        worker.request = AsyncMock(return_value={})
+        self.manager._workers["cloud"] = worker
+        await self.manager.acquire("cloud", "run-1", "ws-1")
+
+        with self.assertRaises(WorkerUnavailable):
+            async with self.manager.watch_browser("cloud", "another-run"):
+                self.fail("A preview was opened for an unrelated run.")
+
+        async with self.manager.watch_browser("cloud", "run-1") as queue:
+            subscribe = decode(socket.send_text.await_args.args[0])
+            self.assertEqual(subscribe["event"], "browser.subscribe")
+            self.assertEqual(subscribe["run_id"], "run-1")
+            stream_id = subscribe["stream_id"]
+            for frame in ("Zmlyc3Q=", "bGF0ZXN0"):
+                worker.browser_event({"event": "browser.frame", "stream_id": stream_id, "data": frame})
+            self.assertEqual(queue.get_nowait(), "bGF0ZXN0")
+            worker.disconnect()
+            self.assertIsNone(queue.get_nowait())
+
+        self.assertFalse(worker.browser_streams)
+        unsubscribe = decode(socket.send_text.await_args.args[0])
+        self.assertEqual(unsubscribe, {**subscribe, "event": "browser.unsubscribe"})
+
     async def test_tool_routing_keeps_browser_workspace_when_desktop_is_unavailable(self):
         browser = self.connect("cloud", "cloud-browser")
         browser.capabilities.update(bash=True, computer_cli=True, browser_view=True,

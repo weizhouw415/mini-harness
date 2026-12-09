@@ -2,11 +2,14 @@
 
 import asyncio
 import base64
+import re
 import secrets
 from collections.abc import Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from anyio import move_on_after
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .protocol import (
@@ -15,6 +18,8 @@ from .protocol import (
     IMAGE_TYPES,
     MAX_IMAGE_BYTES,
     MAX_ARTIFACT_FILE_BYTES,
+    MAX_BROWSER_VIEWERS,
+    MAX_STREAM_FRAME_CHARS,
     VERSION,
     authentication_proof,
     decode,
@@ -56,6 +61,7 @@ class WorkerConnection:
     websocket: WebSocket
     pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    browser_streams: dict[str, asyncio.Queue[str | None]] = field(default_factory=dict)
 
     skill_profiles: list[dict[str, str]] = field(default_factory=list)
     skill_directory: str = ""
@@ -95,6 +101,24 @@ class WorkerConnection:
         for future in self.pending.values():
             if not future.done():
                 future.set_exception(WorkerDisconnected(self.worker_id))
+        for stream_id in self.browser_streams:
+            self.browser_event({"stream_id": stream_id, "event": "browser.end"})
+
+    def browser_event(self, message: dict[str, Any]) -> None:
+        stream_id = message.get("stream_id")
+        if not is_identifier(stream_id):
+            raise ValueError("Invalid browser stream ID")
+        queue = self.browser_streams.get(stream_id)
+        if queue is None:
+            return
+        data = message.get("data") if message["event"] == "browser.frame" else None
+        if message["event"] == "browser.frame" and (
+            not isinstance(data, str) or len(data) > MAX_STREAM_FRAME_CHARS or not re.fullmatch(r"[A-Za-z0-9+/=]+", data)
+        ):
+            raise ValueError("Invalid browser stream frame")
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(data)
 
 
 @dataclass
@@ -171,6 +195,9 @@ class WorkerManager:
                 async with asyncio.timeout(self._heartbeat_timeout):
                     message = decode(await _receive(websocket))
                     if message == {"event": "heartbeat"}:
+                        continue
+                    if message.get("event") in ("browser.frame", "browser.end"):
+                        worker.browser_event(message)
                         continue
                     await self._receive_result(worker, message)
         except WebSocketDisconnect:
@@ -489,6 +516,36 @@ class WorkerManager:
             return None
         result = await worker.request(secrets.token_hex(16), "browser.frame", {"run_id": run_id}, 5)
         return result.get("image") if result.get("mime_type") == "image/jpeg" else None
+
+    @asynccontextmanager
+    async def watch_browser(self, worker_id: str, run_id: str):
+        worker = self._get_worker(worker_id, run_id)
+        if worker.capabilities.get("environment") != "cloud-browser" or worker.capabilities.get("browser_stream") is not True:
+            raise WorkerUnavailable("Live preview is unavailable on this worker.")
+        if len(worker.browser_streams) >= MAX_BROWSER_VIEWERS:
+            raise WorkerUnavailable("The browser already has the maximum number of viewers.")
+        stream_id = secrets.token_hex(16)
+        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=1)
+        worker.browser_streams[stream_id] = queue
+
+        async def send(event):
+            async with worker.send_lock:
+                await worker.websocket.send_text(encode({"event": event, "stream_id": stream_id, "run_id": run_id}))
+
+        try:
+            async with asyncio.timeout(2):
+                await send("browser.subscribe")
+            yield queue
+        except (WebSocketDisconnect, OSError, RuntimeError) as error:
+            raise WorkerDisconnected(worker_id) from error
+        finally:
+            worker.browser_streams.pop(stream_id, None)
+            if self._workers.get(worker_id) is worker:
+                with move_on_after(2, shield=True):
+                    try:
+                        await send("browser.unsubscribe")
+                    except (WebSocketDisconnect, OSError, RuntimeError):
+                        pass
 
     async def stage_artifact(self, worker_id: str, run_id: str, path: str, content: bytes) -> None:
         if not isinstance(content, bytes) or len(content) > MAX_ARTIFACT_FILE_BYTES:

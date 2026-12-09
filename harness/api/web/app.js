@@ -113,14 +113,14 @@ function requestErrorMessage(path, status, data) {
   return "请求失败 (" + status + ")";
 }
 
-async function request(path, { method = "GET", body, extraHeaders, timeout = 12000 } = {}) {
+async function request(path, { method = "GET", body, extraHeaders, timeout = 12000, signal = AbortSignal.timeout(timeout) } = {}) {
   const headers = { "X-Harness-UI": "1", ...extraHeaders };
   if (body !== undefined && !(body instanceof Blob)) {
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(body);
   }
   const response = await fetch(path, {
-    method, headers, body, cache: "no-store", signal: AbortSignal.timeout(timeout),
+    method, headers, body, cache: "no-store", signal,
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
@@ -455,6 +455,7 @@ function closeFilePanel(restoreFocus = true) {
 
 function closeBrowserPanel(restoreFocus = true) {
   if (!browserPreview) return;
+  browserPreview.controller.abort();
   clearTimeout(browserPreview.timer);
   if (browserPreview.url) URL.revokeObjectURL(browserPreview.url);
   browserPreview = null;
@@ -465,52 +466,72 @@ function closeBrowserPanel(restoreFocus = true) {
   if (restoreFocus) $("open-browser").focus({ preventScroll: true });
 }
 
-async function refreshBrowserFrame(preview) {
-  if (browserPreview !== preview) return;
-  let refresh = true;
-  if (!document.hidden) {
-    try {
-      const response = await request(`/v1/runs/${preview.runId}/browser`, { timeout: 7000 });
-      const frame = response.status === 204 ? null : await response.blob();
-      if (browserPreview !== preview) return;
-      if (frame) {
-        const image = $("browser-frame");
-        const previous = preview.url;
-        preview.url = URL.createObjectURL(frame);
-        image.src = preview.url;
-        image.hidden = false;
-        if (previous) URL.revokeObjectURL(previous);
-        refresh = response.headers.get("X-Browser-Frame") !== "final";
-        setText($("browser-frame-status"), refresh ? "实时画面" : "本轮最后一帧");
-      } else if (active.has(run?.status)) {
-        setText($("browser-frame-status"), preview.url ? "等待下一帧…" : "等待 Agent 打开网页…");
-      } else {
-        refresh = preview.emptyChecks++ < 2;
-        setText($("browser-frame-status"), preview.url ? "本轮最后一帧" : "本轮没有可显示的浏览器画面");
-      }
-    } catch (error) {
-      if (browserPreview !== preview) return;
-      setText($("browser-frame-status"), "浏览器画面读取失败 · " + error.message);
-      refresh = active.has(run?.status);
-    }
-  }
-  if (refresh && browserPreview === preview) preview.timer = setTimeout(() => refreshBrowserFrame(preview), 1500);
+function paintBrowserFrame(preview, data) {
+  const binary = atob(data);
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const image = $("browser-frame");
+  const previous = preview.url;
+  preview.url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+  image.src = preview.url;
+  image.hidden = false;
+  if (previous) URL.revokeObjectURL(previous);
+  setText($("browser-frame-status"), "正在直播浏览器画面");
 }
 
-function openBrowserPanel() {
+async function streamBrowser(preview) {
+  try {
+    const response = await request(`/v1/runs/${preview.runId}/browser/stream`, {
+      signal: preview.controller.signal,
+    });
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let buffer = "";
+      while (browserPreview === preview) {
+        const { value, done } = await reader.read();
+        if (done || browserPreview !== preview) break;
+        const messages = (buffer + value).split("\n\n");
+        buffer = messages.pop();
+        for (const message of messages) {
+          if (message.startsWith("data: ")) paintBrowserFrame(preview, message.slice(6));
+          if (message.startsWith("event: end\n")) {
+            setText($("browser-frame-status"), "本轮实时预览已结束");
+            return;
+          }
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  } catch (error) {
+    if (browserPreview !== preview) return;
+    if (error.status && error.status < 500) {
+      setText($("browser-frame-status"), "无法连接实时预览 · " + error.message);
+      return;
+    }
+  }
+  if (browserPreview !== preview) return;
+  if (active.has(run?.status)) {
+    setText($("browser-frame-status"), "连接中断，正在重连…");
+    preview.timer = setTimeout(() => streamBrowser(preview), 1500);
+  } else {
+    setText($("browser-frame-status"), "本轮实时预览已结束");
+  }
+}
+
+function openBrowserPanel(automatic = false) {
   if (!run) return;
   if (browserPreview) {
     closeBrowserPanel();
     return;
   }
   closeFilePanel(false);
-  const preview = { runId: run.id, emptyChecks: 0 };
+  const preview = { runId: run.id, controller: new AbortController() };
   browserPreview = preview;
   $("open-browser").setAttribute("aria-expanded", "true");
-  setText($("browser-frame-status"), "正在读取浏览器画面…");
+  setText($("browser-frame-status"), "等待 Agent 打开网页…");
   toggleSidePanel("browser-panel", true);
-  $("close-browser").focus({ preventScroll: true });
-  void refreshBrowserFrame(preview);
+  if (!automatic) $("close-browser").focus({ preventScroll: true });
+  void streamBrowser(preview);
 }
 
 async function showFile(file, runId, trigger, { localFile, versions = [file] } = {}) {
@@ -1045,6 +1066,10 @@ function appendEvents(view, events, id) {
       if (type === "tool_call") {
         view.phase = "tool";
         view.activeStep = view.calls.get(data.call_id);
+        if (data.tool === "browser_use" && id === run?.id && active.has(run.status) && !view.browserPreviewOffered) {
+          view.browserPreviewOffered = true;
+          if (!sidePanelOverlay.matches && !filePreview && !browserPreview) openBrowserPanel(true);
+        }
       } else if (type === "tool_result") {
         view.phase = "tool-result";
         view.activeStep = null;
@@ -2131,7 +2156,7 @@ $("approval-mode").addEventListener("change", () => {
   if (submission) submission.approvalMode = mode;
   else if (active.has(run?.status)) void updateApprovalMode(conversation, run.id, mode);
 });
-$("open-browser").addEventListener("click", openBrowserPanel);
+$("open-browser").addEventListener("click", () => openBrowserPanel());
 $("close-browser").addEventListener("click", () => closeBrowserPanel());
 $("attach").addEventListener("click", () => $("attachment-input").click());
 $("attachment-input").addEventListener("change", (event) => {

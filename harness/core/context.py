@@ -149,6 +149,7 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
             visible_capabilities.pop(key, None)
     visible_capabilities.pop("skill_workspace", None)
     visible_capabilities.pop("browser_view", None)
+    visible_capabilities.pop("browser_stream", None)
     if visible_capabilities or not run.get("route_by_tool"):
         system.append("Worker capabilities: " + json.dumps(visible_capabilities, ensure_ascii=False))
     profiles = [profile for profile in skill_profiles if permitted(profile)]

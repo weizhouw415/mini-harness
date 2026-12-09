@@ -7,7 +7,7 @@ import ipaddress
 import logging
 import os
 import secrets
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,9 +19,11 @@ from harness.execution.protocol import (
     ARTIFACT_CHUNK_BYTES,
     HANDSHAKE_TIMEOUT,
     IMAGE_TYPES,
+    MAX_BROWSER_VIEWERS,
     MAX_CALLS_PER_RUN,
     MAX_IMAGE_BYTES,
     MAX_JSON_BYTES,
+    MAX_STREAM_FRAME_CHARS,
     VERSION,
     ExecutionBackend,
     authentication_proof,
@@ -310,9 +312,44 @@ async def _client_session(
 ) -> None:
     send_lock = asyncio.Lock()
     heartbeat = asyncio.create_task(_heartbeat(websocket, send_lock, interval))
+    streams: dict[str, asyncio.Task] = {}
+
+    async def stream_browser(stream_id: str, run_id: str):
+        async def send(event, **fields):
+            async with send_lock:
+                await websocket.send(encode({"event": event, "stream_id": stream_id, **fields}))
+
+        try:
+            frames = getattr(runtime.backend, "browser_frames", None)
+            if frames and runtime.active_run and runtime.active_run["run_id"] == run_id:
+                async with aclosing(frames(run_id)) as source:
+                    async for data in source:
+                        if len(data) <= MAX_STREAM_FRAME_CHARS:
+                            await send("browser.frame", data=data)
+                            await asyncio.sleep(0.08)
+        except ConnectionClosed:
+            return
+        except Exception:
+            _LOG.warning("Unable to stream the browser preview", exc_info=True)
+        with suppress(ConnectionClosed):
+            await send("browser.end")
+
     try:
         async for frame in websocket:
             request = decode(frame)
+            event = request.get("event")
+            if event in ("browser.subscribe", "browser.unsubscribe"):
+                stream_id, run_id = request.get("stream_id"), request.get("run_id")
+                if not is_identifier(stream_id) or not is_identifier(run_id):
+                    raise ValueError("Invalid browser stream request")
+                if event == "browser.unsubscribe":
+                    if stream_id in streams:
+                        streams[stream_id].cancel()
+                elif stream_id not in streams and len(streams) < MAX_BROWSER_VIEWERS:
+                    task = asyncio.create_task(stream_browser(stream_id, run_id))
+                    streams[stream_id] = task
+                    task.add_done_callback(lambda _, key=stream_id: streams.pop(key, None))
+                continue
             call_id = request.get("id")
             method = request.get("method")
             params = request.get("params")
@@ -326,8 +363,10 @@ async def _client_session(
             runtime.pending.add(task)
             task.add_done_callback(runtime.pending.discard)
     finally:
-        heartbeat.cancel()
-        await asyncio.gather(heartbeat, return_exceptions=True)
+        tasks = (heartbeat, *streams.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def serve_worker(
