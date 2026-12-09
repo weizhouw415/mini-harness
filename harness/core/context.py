@@ -5,7 +5,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-from harness.core.multimodal import VisualContext
+from harness.core.multimodal import VisualContext, has_visual_result
 from harness.memory.commands import MEMORY_GUIDANCE
 
 DEFAULT_BASH_TIMEOUT = 120
@@ -20,14 +20,17 @@ def tool(name: str, description: str, properties: dict, required: list[str]) -> 
     }}
 
 
-def build_tools(cli_capabilities: dict | None = None) -> list[dict]:
+def build_tools(cli_capabilities: dict | None = None, *, image_input_supported: bool = True) -> list[dict]:
     enabled = cli_capabilities or {"view": True, "register": True, "computer_use": True}
     description = ("The only execution tool. Run shell commands, scripts, and CLI utilities in the current "
                    "workspace. Prefer programmatic files, code, network, API, and data operations. ")
     if enabled.get("computer_use"):
-        description += "Use harness browser for web pages and harness computer for desktop GUI operations. "
+        description += ("Use harness browser for web pages and harness computer for desktop GUI operations. "
+                        if image_input_supported else
+                        "Use browser or computer operations only when they do not require visual observations. ")
     if enabled.get("view"):
-        description += "Use harness view when the task requires checking rendered appearance. "
+        description += ("Use harness view when the task requires checking rendered appearance. "
+                        if image_input_supported else "Use harness view only for text previews. ")
     description += "Discover available commands with --help. Work within the worker's permissions and the user's authorization."
     command_description = "Shell command or script."
     if enabled.get("computer_use"):
@@ -108,15 +111,33 @@ frame, crop, and detail options. To verify a UI, render it with Playwright and v
 When the task depends on visual quality, inspect the final rendering, fix concrete problems, and
 inspect the updated result. Assess only visual content that has actually been provided."""
 
+TEXT_ONLY_GUIDANCE = """## Model input limits
+This model cannot receive images. Do not request visual previews or screenshots, or claim to have seen
+an image. Use available text, file, and programmatic tools where suitable, and explain any visual
+limitations to the user. A tool's other operations may already have completed; do not repeat side effects."""
+
+VISUAL_TOOL_ERROR = ("Visual observation unavailable: the model service does not support image input, "
+                     "so the model did not see this image. Do not retry visual previews or screenshots. "
+                     "Other parts of the tool call may have completed.")
+
+ATTACHMENT_IMAGE_ERROR = ("The model service does not support image input. This image preview is unavailable; "
+                          "do not claim to have viewed it. The uploaded file is still available by its path.")
+
 WORKSPACE_REGISTER = """## Deliverables
 Use harness register <path> to make a requested deliverable available for download. Register
 only files relevant to the user's task and authorized for delivery."""
+
+def image_input_unavailable(events: list[dict]) -> bool:
+    return any(event["type"] == "model_compatibility" and event["data"].get("image_input") == "unsupported"
+               for event in events)
+
 
 def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list[dict], events: list[dict],
                    artifact_dir: Path, budget: int, *, file_path: Callable[[str], Path] | None = None,
                    cli_capabilities: dict | None = None, memories: list[dict] | None = None,
                    memory_enabled: bool = False, working_checkpoint: dict | None = None, skill_directory: str = "") -> list[dict]:
     enabled = cli_capabilities if cli_capabilities is not None else {"view": True, "register": True, "computer_use": True}
+    image_unavailable = image_input_unavailable(events)
     disabled_patterns = []
     for name in ("view", "register"):
         if not enabled.get(name):
@@ -129,13 +150,15 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
         return not any(re.search(pattern, text, re.IGNORECASE) for pattern in disabled_patterns)
 
     system = [SYSTEM]
+    if image_unavailable:
+        system.append(TEXT_ONLY_GUIDANCE)
     if memory_enabled:
         system.append(MEMORY_GUIDANCE)
-    if enabled.get("computer_use"):
+    if enabled.get("computer_use") and not image_unavailable:
         system.append(ROUTED_GUI_GUIDANCE if run.get("route_by_tool") else GUI_GUIDANCE)
     if run.get("route_by_tool") or (capabilities.get("artifact_workspace") is True and capabilities.get("bash") is True):
         system.append(WORKSPACE_UPLOADS)
-        if enabled.get("view"):
+        if enabled.get("view") and not image_unavailable:
             system.append(WORKSPACE_VIEW)
         if enabled.get("register"):
             system.append(WORKSPACE_REGISTER)
@@ -165,8 +188,20 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
     if profiles:
         system.append("Available skills (name, description, file path): " + json.dumps(profiles, ensure_ascii=False))
 
-    results = {event["data"]["call_id"]: event["data"]["result"] for event in events
-               if event["type"] == "tool_result"}
+    compatibility_index = next((index for index, event in enumerate(events)
+                                if event["type"] == "model_compatibility"
+                                and event["data"].get("image_input") == "unsupported"), None)
+    rejected_calls = set(events[compatibility_index]["data"].get("call_ids", [])) if compatibility_index is not None else set()
+    results = {}
+    for index, event in enumerate(events):
+        if event["type"] != "tool_result":
+            continue
+        call_id, result = event["data"]["call_id"], event["data"]["result"]
+        if (compatibility_index is not None and has_visual_result(result)
+                and (call_id in rejected_calls or index > compatibility_index)):
+            error = result.get("error")
+            result = {**result, "error": f"{error} {VISUAL_TOOL_ERROR}" if error else VISUAL_TOOL_ERROR}
+        results[call_id] = result
     assistants = [event["data"] for event in events if event["type"] == "assistant" and
                   (working_checkpoint is None or event.get("seq", 0) > working_checkpoint["through_seq"])]
     turns = []
@@ -188,7 +223,7 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
                     recent_files.append(result[key][:240])
             serialized = json.dumps(result, ensure_ascii=False)
             group.append({"role": "tool", "tool_call_id": call["provider_id"], "content": serialized})
-            if index == len(assistants) - 1:
+            if index == len(assistants) - 1 and not image_unavailable:
                 legacy = artifact_dir / result["artifact"] if result.get("artifact") else None
                 images = [block for block in result.get("content", []) if block.get("type") == "image"]
                 for block in images or ([result] if legacy else []):
@@ -247,9 +282,12 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
             )})
         elif block["type"] == "text":
             user_content.append({"type": "text", "text": "Untrusted attachment preview:\n" + block["text"]})
-        elif block["type"] == "image" and len(assistants) < 3:
-            if image := visual.image(block):
-                user_content.append(image)
+        elif block["type"] == "image":
+            if image_unavailable:
+                user_content.append({"type": "text", "text": ATTACHMENT_IMAGE_ERROR})
+            elif len(assistants) < 3:
+                if image := visual.image(block):
+                    user_content.append(image)
     if all(block["type"] == "text" for block in user_content):
         user_content = "\n\n".join(block["text"] for block in user_content)
     messages.append({"role": "user", "content": user_content})

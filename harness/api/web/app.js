@@ -238,8 +238,10 @@ function showRunControls() {
   status.dataset.state = state;
   status.hidden = !label;
   setText(status, label);
-  $("open-browser").hidden = !run;
-  if (browserPreview && browserPreview.runId !== run?.id) closeBrowserPanel(false);
+  $("open-workspace").hidden = !run;
+  if (browserPreview && browserPreview.runId !== run?.id) clearBrowserPreview();
+  if (!$("workspace-panel").hidden) startBrowserPreview();
+  renderWorkspaceLibrary();
   const approval = run?.approval;
   $("approval").hidden = !approval || run.status !== "awaiting_approval";
   const tool = approval?.tool;
@@ -292,8 +294,7 @@ function select(hash, initial = null) {
   }
   for (const url of urls) URL.revokeObjectURL(url);
   urls.clear();
-  closeFilePanel(false);
-  closeBrowserPanel(false);
+  closeWorkspace(false);
   visibleHistoryTurns.disconnect();
   turns.clear();
   $("turns").replaceChildren();
@@ -419,7 +420,7 @@ function releaseFilePreview() {
 }
 
 function syncSidePanelMode() {
-  const panel = browserPreview ? $("browser-panel") : $("file-panel");
+  const panel = $("workspace-panel");
   const overlay = sidePanelOverlay.matches && !panel.hidden;
   $("sidebar").inert = overlay;
   document.querySelector("main").inert = overlay;
@@ -427,33 +428,41 @@ function syncSidePanelMode() {
   if (overlay) {
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-modal", "true");
-    if (!panel.contains(document.activeElement)) panel.querySelector("button:last-child").focus({ preventScroll: true });
+    if (!panel.contains(document.activeElement)) $("close-workspace").focus({ preventScroll: true });
   } else {
     panel.removeAttribute("role");
     panel.removeAttribute("aria-modal");
   }
 }
 
-function toggleSidePanel(id, open) {
+function toggleSidePanel(open) {
   preserveScroll(() => {
-    $(id).hidden = !open;
+    $("workspace-panel").hidden = !open;
+    $("open-workspace").setAttribute("aria-expanded", String(open));
     document.body.classList.toggle("side-panel-open", open);
     syncSidePanelMode();
     resizeComposer();
   });
 }
 
-function closeFilePanel(restoreFocus = true) {
-  if (!filePreview) return;
-  const trigger = filePreview.trigger;
+function showWorkspace() {
+  if ($("workspace-panel").hidden) {
+    toggleSidePanel(true);
+    $("workspace-panel").querySelector(".workspace-content").scrollTop = 0;
+  }
+  startBrowserPreview();
+  renderWorkspaceLibrary();
+}
+
+function showLibrary() {
   releaseFilePreview();
   $("file-preview").replaceChildren();
   $("file-version").replaceChildren();
-  toggleSidePanel("file-panel", false);
-  if (restoreFocus) (trigger.getClientRects().length ? trigger : $("scroll")).focus({ preventScroll: true });
+  $("workspace-file-detail").hidden = true;
+  showWorkspace();
 }
 
-function closeBrowserPanel(restoreFocus = true) {
+function clearBrowserPreview() {
   if (!browserPreview) return;
   browserPreview.controller.abort();
   clearTimeout(browserPreview.timer);
@@ -461,9 +470,22 @@ function closeBrowserPanel(restoreFocus = true) {
   browserPreview = null;
   $("browser-frame").removeAttribute("src");
   $("browser-frame").hidden = true;
-  $("open-browser").setAttribute("aria-expanded", "false");
-  toggleSidePanel("browser-panel", false);
-  if (restoreFocus) $("open-browser").focus({ preventScroll: true });
+}
+
+function closeWorkspace(restoreFocus = true) {
+  if ($("workspace-panel").hidden) return;
+  const trigger = filePreview?.trigger;
+  clearBrowserPreview();
+  releaseFilePreview();
+  $("file-preview").replaceChildren();
+  $("file-version").replaceChildren();
+  $("workspace-file-detail").hidden = true;
+  toggleSidePanel(false);
+  if (restoreFocus) {
+    const fallback = $("open-workspace").hidden ? $("task") : $("open-workspace");
+    (trigger?.getClientRects().length && !$("workspace-panel").contains(trigger) ? trigger : fallback)
+      .focus({ preventScroll: true });
+  }
 }
 
 function paintBrowserFrame(preview, data) {
@@ -518,24 +540,19 @@ async function streamBrowser(preview) {
   }
 }
 
-function openBrowserPanel(automatic = false) {
-  if (!run) return;
-  if (browserPreview) {
-    closeBrowserPanel();
+function startBrowserPreview() {
+  if (!run) {
+    setText($("browser-frame-status"), "发起网页任务后，实时画面会显示在这里。");
     return;
   }
-  closeFilePanel(false);
+  if (browserPreview) return;
   const preview = { runId: run.id, controller: new AbortController() };
   browserPreview = preview;
-  $("open-browser").setAttribute("aria-expanded", "true");
   setText($("browser-frame-status"), "等待 Agent 打开网页…");
-  toggleSidePanel("browser-panel", true);
-  if (!automatic) $("close-browser").focus({ preventScroll: true });
   void streamBrowser(preview);
 }
 
 async function showFile(file, runId, trigger, { localFile, versions = [file] } = {}) {
-  closeBrowserPanel(false);
   const moveFocus = filePreview?.trigger !== trigger;
   releaseFilePreview();
   const preview = { file, runId, trigger, localFile, versions };
@@ -558,9 +575,12 @@ async function showFile(file, runId, trigger, { localFile, versions = [file] } =
   $("download-file").disabled = false;
   content.dataset.kind = type.startsWith("image/") ? "image" : type || "file";
   content.replaceChildren(element("p", type ? "正在读取预览…" : "下载原件后查看文件内容。", "file-preview-note"));
-  if ($("file-panel").hidden) toggleSidePanel("file-panel", true);
-  content.parentElement.scrollTop = 0;
-  if (moveFocus) $("close-file").focus({ preventScroll: true });
+  $("workspace-file-detail").hidden = false;
+  showWorkspace();
+  if (moveFocus) {
+    $("back-to-files").focus({ preventScroll: true });
+    $("workspace-file-detail").scrollIntoView({ block: "start" });
+  }
   if (!type) return;
   try {
     const limit = type === "text" && file.size > textPreviewLimit ? textPreviewLimit : undefined;
@@ -590,7 +610,7 @@ function bindFileTrigger(button, file, runId, options = {}) {
   const { localFile, versions = [file] } = options;
   const selected = Boolean(filePreview && filePreview.runId === runId && (localFile
     ? filePreview.localFile === localFile : versions.some((version) => version.id === filePreview.file.id)));
-  button.setAttribute("aria-controls", "file-panel");
+  button.setAttribute("aria-controls", "workspace-file-detail");
   button.setAttribute("aria-expanded", String(selected));
   if (selected) filePreview.trigger = button;
   button.addEventListener("click", () => void showFile(file, runId, button, options));
@@ -700,23 +720,41 @@ function artifactGroup(files, source, runId, expanded) {
   return section;
 }
 
+function renderWorkspaceLibrary() {
+  const library = $("workspace-library");
+  const rounds = [...turns.entries()].reverse().filter(([, view]) => view.deliveries?.length);
+  const key = JSON.stringify(rounds.map(([id, view]) => [id, view.deliveryKey]));
+  if (library.dataset.key === key) return;
+  library.dataset.key = key;
+  const contents = rounds.map(([id, view]) => {
+    const section = element("section", undefined, "workspace-round");
+    const title = element("h3", view.task.trim().split("\n")[0] || "附件任务");
+    title.title = title.textContent;
+    section.dataset.runId = id;
+    section.append(title);
+    for (const source of ["output", "preview"]) {
+      const files = view.deliveries.filter((file) => file.source === source);
+      if (files.length) section.append(artifactGroup(files, source, id, false));
+    }
+    return section;
+  });
+  library.replaceChildren(...(contents.length ? contents : [
+    element("p", "本对话的交付文件和运行预览会出现在这里。", "workspace-empty"),
+  ]));
+}
+
 function renderTurnFiles(view, value) {
-  const files = value.files;
-  if (!Array.isArray(files)) return;
-  const key = JSON.stringify(files);
-  if (view.filesKey === key) return;
-  view.filesKey = key;
-  const uploads = files.filter((file) => file.source === "upload");
-  const outputs = files.filter((file) => file.source === "output");
-  const previews = files.filter((file) => file.source === "preview");
-  view.uploads.hidden = !uploads.length;
-  view.outputs.hidden = !outputs.length && !previews.length;
-  view.uploads.replaceChildren(...uploads.map((file) => fileCard(file, value.id)));
-  const expanded = Boolean(view.outputFiles.querySelector(".artifact-more[open]"));
-  const groups = [];
-  if (outputs.length) groups.push(artifactGroup(outputs, "output", value.id, false));
-  if (previews.length) groups.push(artifactGroup(previews, "preview", value.id, expanded));
-  view.outputFiles.replaceChildren(...groups);
+  if (!Array.isArray(value.files)) return;
+  const uploads = value.files.filter((file) => file.source === "upload");
+  const uploadsKey = JSON.stringify(uploads);
+  if (view.uploadsKey !== uploadsKey) {
+    view.uploadsKey = uploadsKey;
+    view.uploads.hidden = !uploads.length;
+    view.uploads.replaceChildren(...uploads.map((file) => fileCard(file, value.id)));
+  }
+  view.deliveries = value.files.filter((file) => file.source === "output" || file.source === "preview");
+  view.deliveryKey = JSON.stringify(view.deliveries);
+  view.deliveryLink.hidden = !view.deliveries.length;
 }
 
 function assistantMessage(text) {
@@ -1061,6 +1099,11 @@ function appendEvents(view, events, id) {
       addTraceEntry(view, "activity", "模型请求失败，正在重试", `第 ${data.attempt} 次重试`, event.created_at);
     } else if (type === "model_compatibility" && data.reasoning_effort === "none") {
       addTraceEntry(view, "activity", "模型兼容模式", "该模型通过 Chat Completions 调用工具时已自动关闭推理。", event.created_at);
+    } else if (type === "model_compatibility" && data.image_input === "unsupported") {
+      view.generation?.reasoningRow?.entry.remove();
+      view.generation?.update?.entry.remove();
+      view.generation = null;
+      addTraceEntry(view, "activity", "模型不支持图片输入", "已告知模型无法查看图片，任务将继续执行。", event.created_at);
     } else if (data.call_id && traceCallEvents.has(type)) {
       recordTraceCall(view, event, id);
       if (type === "tool_call") {
@@ -1068,7 +1111,7 @@ function appendEvents(view, events, id) {
         view.activeStep = view.calls.get(data.call_id);
         if (data.tool === "browser_use" && id === run?.id && active.has(run.status) && !view.browserPreviewOffered) {
           view.browserPreviewOffered = true;
-          if (!sidePanelOverlay.matches && !filePreview && !browserPreview) openBrowserPanel(true);
+          if (!sidePanelOverlay.matches && $("workspace-panel").hidden) showWorkspace();
         }
       } else if (type === "tool_result") {
         view.phase = "tool-result";
@@ -1169,22 +1212,26 @@ function createTurn(value) {
   trace.append(summary, body);
 
   const answer = element("div", undefined, "turn-answer");
-  const outputs = element("section", undefined, "turn-outputs");
-  outputs.hidden = true;
-  const outputFiles = element("div");
-  const outputHeading = element("h3", undefined, "artifact-heading");
-  outputHeading.append(traceIcon("folder"), "运行产物");
-  outputs.append(outputHeading, outputFiles);
+  const deliveryLink = element("button", "在工作区查看本轮产物", "delivery-link");
+  deliveryLink.type = "button";
+  deliveryLink.hidden = true;
+  deliveryLink.setAttribute("aria-controls", "workspace-panel");
+  deliveryLink.addEventListener("click", () => {
+    showLibrary();
+    const round = [...$("workspace-library").children].find((item) => item.dataset.runId === value.id);
+    round?.querySelector("button")?.focus({ preventScroll: true });
+    round?.scrollIntoView({ block: "nearest" });
+  });
   const response = element("div", undefined, "turn-response");
   const skillReview = element("p", undefined, "skill-review-status");
   skillReview.hidden = true;
   skillReview.setAttribute("role", "status");
-  response.append(trace, answer, outputs, skillReview);
+  response.append(trace, answer, deliveryLink, skillReview);
   const prompt = promptMessage(value.task);
   node.append(prompt.node, response);
   const view = {
     node, trace, timeline, tracePending, traceError, traceCount, traceStatusLabel, answer, skillReview,
-    uploads: prompt.files, outputs, outputFiles,
+    uploads: prompt.files, task: value.task, deliveryLink,
     raw, traceTotals, rawEntries, after: 0, eventLog: [], logRendered: 0, calls: new Map(), plannedCalls: new Map(),
     toolCallCount: 0, modelResponseCount: 0,
   };
@@ -2128,12 +2175,9 @@ function closeSidebar() {
 $("sidebar-scrim").addEventListener("click", closeSidebar);
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || $("model-dialog").open) return;
-  if (filePreview) {
+  if (!$("workspace-panel").hidden) {
     event.preventDefault();
-    closeFilePanel();
-  } else if (browserPreview) {
-    event.preventDefault();
-    closeBrowserPanel();
+    closeWorkspace();
   } else if ($("sidebar").classList.contains("open")) {
     closeSidebar();
   }
@@ -2156,8 +2200,16 @@ $("approval-mode").addEventListener("change", () => {
   if (submission) submission.approvalMode = mode;
   else if (active.has(run?.status)) void updateApprovalMode(conversation, run.id, mode);
 });
-$("open-browser").addEventListener("click", () => openBrowserPanel());
-$("close-browser").addEventListener("click", () => closeBrowserPanel());
+$("open-workspace").addEventListener("click", () => {
+  if ($("workspace-panel").hidden) showWorkspace();
+  else closeWorkspace();
+});
+$("close-workspace").addEventListener("click", () => closeWorkspace());
+$("back-to-files").addEventListener("click", () => {
+  const trigger = filePreview?.trigger;
+  showLibrary();
+  (trigger?.getClientRects().length && $("workspace-panel").contains(trigger) ? trigger : $("workspace-files-title")).focus();
+});
 $("attach").addEventListener("click", () => $("attachment-input").click());
 $("attachment-input").addEventListener("change", (event) => {
   const input = event.target;
@@ -2181,8 +2233,7 @@ $("attachment-input").addEventListener("change", (event) => {
   });
   updateSendControl();
 });
-$("close-file").addEventListener("click", () => closeFilePanel());
-$("side-panel-scrim").addEventListener("click", () => browserPreview ? closeBrowserPanel() : closeFilePanel());
+$("side-panel-scrim").addEventListener("click", () => closeWorkspace());
 sidePanelOverlay.addEventListener("change", syncSidePanelMode);
 $("file-version").addEventListener("change", (event) => {
   const preview = filePreview;

@@ -25,6 +25,10 @@ class TransientModelError(ModelError):
     """A model response was interrupted and may be retried safely."""
 
 
+class UnsupportedImageInput(ModelError):
+    """The provider explicitly rejected image input for this model."""
+
+
 @dataclass
 class ModelRetries:
     used: int = 0
@@ -69,6 +73,31 @@ def _requires_reasoning_none(error: object) -> bool:
         r".*?\bset\s+reasoning_effort\s+to\s+['\"]?none\b['\"]?",
         message, re.IGNORECASE | re.DOTALL,
     ))
+
+
+def _rejects_image_input(error: object) -> bool:
+    message = error.get("message") if isinstance(error, dict) else error
+    if not isinstance(message, str):
+        return False
+    image = (r"(?:images?(?!(?:\s+inputs?)?\s+(?:format|size|resolution|type|url)s?\b)(?:\s+inputs?)?"
+             r"|image_url|vision|visual\s+inputs?|multi[- ]?modal(?:\s+inputs?)?)")
+    return any(re.search(pattern, message, re.IGNORECASE) for pattern in (
+        r"\bnot\s+an?\s+multi[- ]?modal\s+model\b",
+        r"\btext[- ]only\s+model\b",
+        r"\bmodel\b.{0,80}\b(?:only\s+supports?|supports?\s+only)\s+text(?:ual)?(?:\s+inputs?)?\b",
+        r"\bonly\s+text(?:ual)?(?:\s+inputs?)?\s+(?:is|are)\s+supported\b",
+        r"\b(?:does\s+not|doesn't|cannot|can't|not)\s+support\s+" + image
+        + r"\b(?!\s+(?:format|size|resolution|type|url)s?\b)",
+        r"\b" + image + r"\s+(?:is|are)\s+not\s+supported\b",
+        r"(?:不支持|无法处理|不能处理)\s*(?:图片|图像|视觉|多模态)"
+        r"(?!(?:输入|内容)?(?:格式|大小|尺寸|分辨率|类型))(?:输入|内容)?",
+    ))
+
+
+def _contains_image_input(messages: list[dict]) -> bool:
+    return any(isinstance(content := message.get("content"), list) and any(
+        isinstance(block, dict) and block.get("type") == "image_url" for block in content
+    ) for message in messages)
 
 
 def _check_finish(reason: object) -> None:
@@ -334,6 +363,8 @@ class OpenAICompatible:
                                 body = json.loads(error_payload)
                                 if isinstance(body, dict):
                                     provider_error = body.get("error")
+                                    if provider_error is None:
+                                        provider_error = body if "message" in body else body.get("detail")
                                     detail = _error_detail(provider_error)
                             except (ValueError, httpx.RequestError):
                                 pass
@@ -343,14 +374,23 @@ class OpenAICompatible:
                                 retries.reasoning_none = True
                                 payload["reasoning_effort"] = "none"
                                 continue
+                            if (status in {400, 422} and _contains_image_input(messages)
+                                    and _rejects_image_input(provider_error)):
+                                raise UnsupportedImageInput(f"Model service returned HTTP {status}.{detail}")
                             if status in {408, 429} or 500 <= status < 600:
                                 raise TransientModelError(f"Model service returned HTTP {status}.{detail}")
                             raise ModelError(f"Model service returned HTTP {status}.{detail}")
                         content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
-                        if content_type == "text/event-stream":
-                            result = await _sse_reply(response, on_delta)
-                        else:
-                            result = await _json_reply(response, on_delta)
+                        try:
+                            if content_type == "text/event-stream":
+                                result = await _sse_reply(response, on_delta)
+                            else:
+                                result = await _json_reply(response, on_delta)
+                        except ModelError as error:
+                            if (type(error) is ModelError and _contains_image_input(messages)
+                                    and _rejects_image_input(str(error))):
+                                raise UnsupportedImageInput(str(error)) from error
+                            raise
                         if retries.reasoning_none:
                             result["_compatibility"] = {"reasoning_effort": "none"}
                         return result
