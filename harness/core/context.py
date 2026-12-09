@@ -6,9 +6,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from harness.core.multimodal import VisualContext, has_visual_result
+from harness.execution.protocol import MAX_BASH_TIMEOUT
 from harness.memory.commands import MEMORY_GUIDANCE
 
-DEFAULT_BASH_TIMEOUT = 120
+DEFAULT_BASH_TIMEOUT = MAX_BASH_TIMEOUT
 
 
 def tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -20,7 +21,8 @@ def tool(name: str, description: str, properties: dict, required: list[str]) -> 
     }}
 
 
-def build_tools(cli_capabilities: dict | None = None, *, image_input_supported: bool = True) -> list[dict]:
+def build_tools(cli_capabilities: dict | None = None, *, image_input_supported: bool = True,
+                max_tool_seconds: int = MAX_BASH_TIMEOUT) -> list[dict]:
     enabled = cli_capabilities or {"view": True, "register": True, "computer_use": True}
     description = ("The only execution tool. Run shell commands, scripts, and CLI utilities in the current "
                    "workspace. Prefer programmatic files, code, network, API, and data operations. ")
@@ -35,9 +37,11 @@ def build_tools(cli_capabilities: dict | None = None, *, image_input_supported: 
     command_description = "Shell command or script."
     if enabled.get("computer_use"):
         command_description = "Shell command, script, or one standalone harness browser or harness computer command."
+    timeout_limit = min(max_tool_seconds, MAX_BASH_TIMEOUT)
     return [tool("bash", description, {
         "command": {"type": "string", "description": command_description},
-        "timeout": {"type": "integer", "minimum": 1, "default": DEFAULT_BASH_TIMEOUT,
+        "timeout": {"type": "integer", "minimum": 1, "maximum": timeout_limit,
+                    "default": min(DEFAULT_BASH_TIMEOUT, timeout_limit),
                     "description": "Maximum time to allow the command, in seconds."},
     }, ["command"])]
 
