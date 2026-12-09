@@ -23,9 +23,9 @@ from harness.channels.feishu import FeishuService, FeishuSettings, MAX_TASK_LENG
 from harness.channels.feishu_registration import FeishuRegistration, RegistrationMode
 from harness.channels.feishu_transport import FeishuTransport
 from harness.config import CapabilityConfig, MemoryConfig, ModelConfig, Settings
-from harness.core.agent import Agent
+from harness.core.agent import Agent, TERMINAL_STATUSES
 from harness.core.llm import ModelError, OpenAICompatible
-from harness.execution.router import WorkerCallError, WorkerDisconnected, WorkerManager, WorkerTarget, WorkerUnavailable
+from harness.execution.router import WorkerManager, WorkerTarget, desktop_workspace_id
 from harness.skills.migration import migrate_skill_catalog
 from harness.storage.sqlite import Conflict, NotFound, RunStore, SessionChannel
 from harness.memory.store import MemoryStore
@@ -39,6 +39,7 @@ class RunRequest(BaseModel):
     session_id: str | None = None
     worker_id: str | None = None
     worker_target: WorkerTarget | None = None
+    route_by_tool: StrictBool = False
     approval_mode: Literal["manual", "auto", "allow"] | None = None
     upload_ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(
         default_factory=list, max_length=MAX_UPLOADS,
@@ -135,10 +136,12 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             run = store.get(run_id)
         except NotFound:
             return False
-        return (
-            run["worker_id"] == worker_id and run["workspace_id"] == workspace_id
-            and run["status"] in {"queued", "running", "awaiting_approval", "paused"}
-        )
+        if run["status"] in TERMINAL_STATUSES:
+            return False
+        if run["worker_id"] == worker_id and run["workspace_id"] == workspace_id:
+            return True
+        return (run["route_by_tool"] and run["desktop_worker_id"] == worker_id
+                and desktop_workspace_id(run["workspace_id"]) == workspace_id)
 
     workers = (worker_manager if worker_manager is not None
                else WorkerManager(settings.worker_secret, retain_run=retain_run))
@@ -152,6 +155,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     def start(task: str, session_id: str | None, worker_id: str | None,
               approval_mode: Literal["manual", "auto", "allow", "legacy"] = "legacy",
               upload_ids: list[str] | None = None, *, worker_target: WorkerTarget | None = None,
+              route_by_tool: bool = False,
               memory_input: str | None = None, run_id: str | None = None, channel: SessionChannel = "web"):
         if upload_ids and not task.strip():
             task = "请查看我上传的附件。"
@@ -159,8 +163,11 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             raise HTTPException(422, f"The task must contain 1 to {MAX_TASK_LENGTH} characters.")
         if worker_id is not None and worker_target is not None:
             raise HTTPException(422, "Specify either worker_id or worker_target.")
+        if route_by_tool and (worker_id is not None or worker_target is not None):
+            raise HTTPException(422, "Tool routing cannot be combined with a fixed worker_id or worker_target.")
         run = store.create(task, session_id, worker_id, approval_mode, upload_ids=upload_ids,
-                           worker_target=worker_target, memory_input=memory_input if memory_input is not None else task,
+                           worker_target=worker_target, route_by_tool=route_by_tool,
+                           memory_input=memory_input if memory_input is not None else task,
                            run_id=run_id, channel=channel)
         agent.schedule(run["id"])
         return store.get(run["id"], include_files=True)
@@ -188,13 +195,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        run = store.get(run_id)
-        if run["worker_id"]:
-            try:
-                await workers.release(run["worker_id"], run_id)
-            except (WorkerUnavailable, WorkerDisconnected, WorkerCallError):
-                pass
-        return run
+        await agent.release(run_id)
+        return store.get(run_id)
 
     feishu = FeishuService(store, start_feishu, feishu_transport_factory, decide_feishu,
                            model_config=model_config, cancel_task=cancel_task)
@@ -578,7 +580,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     @app.post("/v1/runs", status_code=202, dependencies=control)
     async def start_run(request: RunRequest):
         return start(request.task, request.session_id, request.worker_id, request.approval_mode or "legacy",
-                     request.upload_ids, worker_target=request.worker_target)
+                     request.upload_ids, worker_target=request.worker_target, route_by_tool=request.route_by_tool)
 
     @app.get("/v1/runs", dependencies=control)
     async def list_runs():
@@ -595,6 +597,17 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     @app.get("/v1/runs/{run_id}", dependencies=control)
     async def get_run(run_id: str):
         return store.get(run_id, include_files=True)
+
+    @app.get("/v1/runs/{run_id}/browser", dependencies=control)
+    async def browser_view(run_id: str):
+        run = store.get(run_id)
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        path = store.browser_frame_path(run_id)
+        if path.is_file():
+            return FileResponse(path, media_type="image/jpeg", headers={**headers, "X-Browser-Frame": "final"})
+        if frame := await agent.browser_frame(run):
+            return Response(frame, media_type="image/jpeg", headers={**headers, "X-Browser-Frame": "live"})
+        return Response(status_code=204, headers=headers)
 
     @app.get("/v1/runs/{run_id}/skill-review", dependencies=control)
     async def get_skill_review(run_id: str):

@@ -63,6 +63,8 @@ class RunStore:
                     requested_worker TEXT,
                     worker_target TEXT CHECK(worker_target IN ('auto', 'browser', 'desktop')),
                     worker_id TEXT,
+                    desktop_worker_id TEXT,
+                    route_by_tool INTEGER NOT NULL DEFAULT 0,
                     workspace_id TEXT NOT NULL,
                     task TEXT NOT NULL,
                     status TEXT NOT NULL,
@@ -129,6 +131,10 @@ class RunStore:
                     ALTER TABLE runs ADD COLUMN worker_target TEXT
                         CHECK(worker_target IN ('auto', 'browser', 'desktop'))
                 """)
+            if "desktop_worker_id" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN desktop_worker_id TEXT")
+            if "route_by_tool" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN route_by_tool INTEGER NOT NULL DEFAULT 0")
             if "model_provider_id" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN model_provider_id TEXT")
             if "model_id" not in columns:
@@ -175,7 +181,7 @@ class RunStore:
 
     def create(self, task: str, session_id: str | None, worker_id: str | None,
                approval_mode: ApprovalMode = "legacy", *, upload_ids: list[str] | None = None,
-               worker_target: str | None = None, memory_input: str | None = None,
+               worker_target: str | None = None, route_by_tool: bool = False, memory_input: str | None = None,
                run_id: str | None = None, channel: SessionChannel = "web") -> dict:
         run_id, workspace_id = run_id or uuid4().hex, uuid4().hex
         upload_ids = upload_ids or []
@@ -212,10 +218,10 @@ class RunStore:
             created = now()
             try:
                 db.execute(
-                    """INSERT INTO runs (id, session_id, requested_worker, worker_target, workspace_id, task,
+                    """INSERT INTO runs (id, session_id, requested_worker, worker_target, route_by_tool, workspace_id, task,
                        status, approval_mode, model_provider_id, model_id, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
-                    (run_id, session_id, worker_id, worker_target, workspace_id, task, approval_mode,
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                    (run_id, session_id, worker_id, worker_target, route_by_tool, workspace_id, task, approval_mode,
                      provider_id, model_id, created, created),
                 )
             except sqlite3.IntegrityError as error:
@@ -234,6 +240,7 @@ class RunStore:
             if row is None:
                 raise NotFound("Run not found.")
             run = dict(row)
+            run["route_by_tool"] = bool(run["route_by_tool"])
             run["approval"] = json.loads(run["approval"]) if run["approval"] else None
             if include_files:
                 run["files"] = self._run_files(db, run_id)
@@ -397,6 +404,7 @@ class RunStore:
             self._append(db, run_id, kind, data)
 
     def transition(self, run_id: str, source: set[str], status: str, *, worker_id: str | None = None,
+                   desktop_worker_id: str | None = None,
                    error: str | None = None, output: str | None = None, approval: dict | None = None,
                    event: tuple[str, dict] | None = None, memory_extract: bool = False,
                    skill_review: bool | Literal["auto"] = False):
@@ -404,9 +412,10 @@ class RunStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute(
-                f"""UPDATE runs SET status = ?, worker_id = COALESCE(?, worker_id), error = ?,
+                f"""UPDATE runs SET status = ?, worker_id = COALESCE(?, worker_id),
+                    desktop_worker_id = COALESCE(?, desktop_worker_id), error = ?,
                     output = ?, approval = ?, updated_at = ? WHERE id = ? AND status IN ({conditions})""",
-                (status, worker_id, error, output, json.dumps(approval) if approval else None,
+                (status, worker_id, desktop_worker_id, error, output, json.dumps(approval) if approval else None,
                  now(), run_id, *sorted(source)),
             )
             if changed.rowcount != 1:
@@ -500,3 +509,9 @@ class RunStore:
         if not re.fullmatch(r"[0-9a-f]{32}\.(?:png|jpg|webp)", artifact):
             raise NotFound("Artifact not found.")
         return self.directory / "artifacts" / run_id / artifact
+
+    def browser_frame_path(self, run_id: str) -> Path:
+        return self.directory / "artifacts" / run_id / "browser.jpg"
+
+    def save_browser_frame(self, run_id: str, frame: bytes) -> None:
+        self._write_file(self.browser_frame_path(run_id), frame)

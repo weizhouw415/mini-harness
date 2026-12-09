@@ -5,7 +5,9 @@
 侧栏按「网页对话」和「飞书对话」分别显示最多 100 个近期会话及其运行状态，通过 CLI 创建的会话列在「网页对话」中。点击「新建对话」会创建网页会话。网页会话在当前轮结束后可继续发送消息。
 助手回复支持 Markdown。每轮可展开运行轨迹和截图，也可以审批、恢复或取消当前运行。Enter 发送，Shift+Enter 换行。
 
-输入框下方默认使用「自动选择」，优先使用空闲的桌面 Worker，也可在桌面忙碌或离线时使用空闲的浏览器 Worker。可手动指定环境，或切回「自动选择」。审批卡和运行轨迹会显示操作目标。
+Agent 根据任务选用命令。打开网站、填表或下载文件时用 `harness browser`，操作本机应用和系统界面时用 `harness computer`。同一轮可以使用两种操作。审批卡和运行轨迹会显示实际的操作目标。
+
+点击对话右上方的「浏览器」可以查看当前 Run 的页面画面，运行结束后可查看保存的最后一帧。每个 Run 使用独立的 Chromium 会话，浏览器操作在后台完成，不占用本机屏幕、键盘或鼠标。
 
 ## 命令行
 
@@ -14,10 +16,11 @@
 ```bash
 mini-harness workers
 mini-harness run '打开 https://example.com，截图并告诉我页面标题。' --wait
+mini-harness browser RUN_ID --output browser.jpg
 mini-harness trace RUN_ID
 ```
 
-CLI 自动选择优先使用桌面 Worker。服务尚未识别到启用了桌面控制的 Worker 时，才会自动选择浏览器 Worker。如果已知的桌面 Worker 都忙碌或离线，任务会暂停，待桌面可用后可用 `mini-harness resume RUN_ID` 继续。使用 `--worker WORKER_ID` 可指定节点，使用 `--session SESSION_ID` 可延续会话。已经绑定的 Run 需要原 Worker 和原工作区。如果 Worker 进程重启并丢失工作区，请启动新 Run。断线发生在操作发出之后时，轨迹会记录结果未知，Agent 可以先观察再决定下一步。用 `mini-harness cancel RUN_ID` 取消并释放节点。
+CLI 默认与网页一样按操作自动选择环境。需要固定到指定节点时仍可使用 `--worker WORKER_ID`，用 `--session SESSION_ID` 可以延续会话。所需环境忙碌或离线时任务会暂停，待环境可用后可用 `mini-harness resume RUN_ID` 继续。已经绑定的操作需要原 Worker 和原工作区。如果 Worker 进程重启并丢失工作区，请启动新 Run。断线发生在操作发出之后时，轨迹会记录结果未知，Agent 可以先观察再决定下一步。用 `mini-harness cancel RUN_ID` 取消并释放节点。
 
 `mini-harness run` 默认使用自动审批，可用 `--approval-mode manual` 或 `--approval-mode allow` 切换模式。`--wait` 遇到待审批操作时会返回 Run ID 和操作详情。用 `mini-harness approve RUN_ID CALL_ID allow` 放行，或用 `deny` 拒绝。通过 `mini-harness status RUN_ID` 查看后续状态。
 
@@ -31,7 +34,7 @@ CLI 自动选择优先使用桌面 Worker。服务尚未识别到启用了桌面
 
 ## 上传附件与查看产物
 
-通过输入框旁的附件按钮选择文件。每轮可上传 8 个文件，单个文件最多 20 MiB，合计最多 40 MiB。原件保存在服务端，并在该轮开始时复制到 Worker 的 `uploads/` 目录。模型会收到原件路径，并在前几步收到支持格式的图像预览或文本摘要。
+通过输入框旁的附件按钮选择文件。每轮可上传 8 个文件，单个文件最多 20 MiB，合计最多 40 MiB。原件保存在服务端，浏览器和 Bash 工作区就绪后会收到 `uploads/` 目录中的副本。模型会收到原件路径，并在前几步收到支持格式的图像预览或文本摘要。
 
 Agent 可以通过 Bash 执行 `harness view`，主动查看工作区内的文件。例如用 Playwright 生成 `preview.png`，再执行 `harness view preview.png`，模型就可以检查实际渲染效果。`harness view --help` 列出页面、工作表、视频帧和图像裁剪等选项。用 `harness register <文件路径>` 将原件交付给用户。两条命令在 Bash 调用结束时读取文件，并沿用现有的 Bash 审批模式。
 

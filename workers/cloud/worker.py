@@ -39,7 +39,7 @@ class WorkerBackend:
         return {
             "environment": "cloud-browser", "desktop": False, "bash": True,
             "safe_bash_path": True, "artifact_workspace": True,
-            "cli_capability_toggles": True,
+            "cli_capability_toggles": True, "browser_view": True,
             "computer": True, "computer_cli": True, "download": True, "upload": True, "actions": list(BROWSER_ACTIONS),
             "computer_targets": {"browser": list(BROWSER_ACTIONS)},
         }
@@ -125,6 +125,13 @@ class WorkerBackend:
                 return await self._browser.computer(run.browser_session, run.path, command)
 
             return await run_computer_cli(run.path, action, execute, observe=observe, output=output)
+
+    async def browser_frame(self, run_id: str) -> dict:
+        run = self._runs.get(run_id)
+        if run is None or run.closed or run.lock.locked():
+            return {}
+        async with run.lock:
+            return await self._browser.frame(run.browser_session)
 
     async def close_run(self, run_id: str) -> None:
         run = self._runs.get(run_id)

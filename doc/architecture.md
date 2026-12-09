@@ -3,12 +3,12 @@
 Mini Harness 采用单工具架构。一个 Agent Loop 统一推理、执行和观察，模型通过一个执行入口调用 Worker 上的命令、程序和可复用技能。
 
 - **Bash 是唯一的模型执行接口。** 优先用命令、脚本、SDK 和 API 处理任务。
-- **CLI 封装能力。** `harness computer` 操作界面，`harness view` 检查产物，`harness register` 交付文件。
+- **CLI 封装能力。** `harness browser` 操作网页，`harness computer` 操作本机桌面，`harness view` 检查产物，`harness register` 交付文件。
 - **Artifact 承载感知。** 上传文件、截图和运行产物共享文件引用与多模态观察。支持视觉的模型可以直接查看画面，再据此验证和修正结果。
 - **Skills 沉淀可复用的能力。** Agent 将有效的流程和脚本保存到技能库，后续任务可以直接查找和复用。
 - **Harness 是稳定的运行时。** 运行时负责绑定 Worker、审批、工作区、事件记录和恢复。新能力可以通过 CLI、Skill 或脚本扩展，模型接口和 Agent Loop 保持稳定。
 
-同一次 Run 的浏览器、命令和文件留在同一个 Worker 中。SQLite 保存会话、审批、工具轨迹和恢复状态。Bash 命令可指定 `timeout`，默认 120 秒，并受 `HARNESS_MAX_TOOL_SECONDS` 上限约束。
+同一次 Run 的浏览器、Bash 命令和任务文件共享一个工作区。涉及本机界面时，Harness 会另外连接桌面环境。SQLite 保存环境绑定、审批、工具轨迹和恢复状态。浏览器面板定时从 Run 的 Chromium 会话获取画面。Bash 命令可指定 `timeout`，默认 120 秒，并受 `HARNESS_MAX_TOOL_SECONDS` 上限约束。
 
 ## 模型与会话
 

@@ -251,6 +251,9 @@ main {
 .conversation-icon { color: var(--accent); width: 19px; height: 19px; }
 #title { font-size: 14px; font-weight: 675; }
 #menu, #sidebar-scrim { display: none; }
+.conversation-actions { display: flex; flex: none; align-items: center; gap: 8px; }
+#open-browser { padding: 4px 9px; font-size: 12px; }
+#open-browser[aria-expanded="true"] { color: var(--accent); background: var(--soft); }
 
 #status {
   display: inline-flex;
@@ -852,7 +855,7 @@ dialog input:not([type="checkbox"]), dialog textarea {
 .artifact-more[open] > summary .trace-icon { transform: rotate(90deg); }
 .artifact-more > .artifact-grid { margin-top: 7px; }
 
-#file-panel {
+#file-panel, #browser-panel {
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -878,7 +881,12 @@ dialog input:not([type="checkbox"]), dialog textarea {
 .file-panel-actions button { display: flex; align-items: center; gap: 5px; min-height: 32px; color: var(--muted); }
 .file-panel-actions .icon { width: 16px; height: 16px; }
 #download-file { padding: 5px 8px; font-size: 12px; }
-#close-file { justify-content: center; width: 32px; padding: 0; border-color: transparent; }
+#close-file, #close-browser { justify-content: center; width: 32px; padding: 0; border-color: transparent; }
+
+#browser-panel-title { margin: 0; }
+.browser-panel-body { padding: 12px 16px; overflow: auto; }
+#browser-frame-status { margin: 0 0 8px; color: var(--muted); font-size: 12px; }
+#browser-frame { display: block; width: 100%; border-radius: 8px; border: 1px solid var(--line); }
 
 .file-panel-heading {
   display: flex;
@@ -924,15 +932,15 @@ dialog input:not([type="checkbox"]), dialog textarea {
 }
 
 @media (min-width: 1121px) {
-  body.file-panel-open {
+  body.side-panel-open {
     --page-gutter: clamp(16px, 2vw, 30px);
     grid-template-columns: 252px minmax(0, 1fr) clamp(380px, 36vw, 640px);
   }
 }
 
 @media (max-width: 1120px) {
-  #file-panel-scrim { position: fixed; z-index: 4; inset: 0; background: #251e3d65; }
-  #file-panel {
+  #side-panel-scrim { position: fixed; z-index: 4; inset: 0; background: #251e3d65; }
+  #file-panel, #browser-panel {
     position: fixed;
     z-index: 5;
     inset: 0 0 0 auto;

@@ -1,4 +1,4 @@
-"""Authenticate outbound workers and route a run to a single execution environment."""
+"""Authenticate outbound workers and route requests to their reserved workspaces."""
 
 import asyncio
 import base64
@@ -27,6 +27,10 @@ from .protocol import (
 
 
 WorkerTarget = Literal["auto", "browser", "desktop"]
+
+
+def desktop_workspace_id(workspace_id: str) -> str:
+    return f"{workspace_id}-desktop"
 
 
 class WorkerUnavailable(RuntimeError):
@@ -234,11 +238,10 @@ class WorkerManager:
             or active_run["workspace_id"] != reservation.workspace_id
         ):
             raise ValueError("Worker reports a conflicting active run")
-        if active_run is not None and any(
-            other_id != worker_id and active_run["run_id"] == item.run_id
-            for other_id, item in self._reservations.items()
+        if active_run is not None and self._workspace_reserved(
+            active_run["run_id"], active_run["workspace_id"], except_worker=worker_id,
         ):
-            raise ValueError("Worker reports a run reserved on another worker")
+            raise ValueError("Worker reports a workspace reserved on another worker")
         if active_run is not None:
             if reservation is None:
                 reservation = _Reservation(active_run["run_id"], active_run["workspace_id"])
@@ -315,8 +318,8 @@ class WorkerManager:
         on_reserved: Callable[[WorkerConnection], None] | None = None,
     ) -> WorkerConnection:
         self._validate_run(run_id, workspace_id)
-        if any(item.run_id == run_id for item in self._reservations.values()):
-            raise WorkerUnavailable(f"Run {run_id} is already reserved")
+        if self._workspace_reserved(run_id, workspace_id):
+            raise WorkerUnavailable(f"Workspace for run {run_id} is already reserved")
         if worker_id is None:
             worker_id = self._default_worker_id()
         worker = self._workers.get(worker_id)
@@ -389,11 +392,8 @@ class WorkerManager:
         worker = self._workers.get(worker_id)
         if worker is None:
             raise WorkerDisconnected(worker_id)
-        if any(
-            key != worker_id and item.run_id == run_id
-            for key, item in self._reservations.items()
-        ):
-            raise WorkerUnavailable(f"Run {run_id} is reserved on a different worker")
+        if self._workspace_reserved(run_id, workspace_id, except_worker=worker_id):
+            raise WorkerUnavailable(f"Workspace for run {run_id} is reserved on a different worker")
         reservation = self._reservations.get(worker_id)
         if reservation is None:
             reservation = _Reservation(run_id, workspace_id)
@@ -441,6 +441,12 @@ class WorkerManager:
         if not is_identifier(run_id) or not is_identifier(workspace_id):
             raise ValueError("Invalid run or workspace ID")
 
+    def _workspace_reserved(self, run_id: str, workspace_id: str, *, except_worker: str | None = None) -> bool:
+        return any(
+            key != except_worker and item.run_id == run_id and item.workspace_id == workspace_id
+            for key, item in self._reservations.items()
+        )
+
     def _get_worker(self, worker_id: str, run_id: str) -> WorkerConnection:
         reservation = self._reservations.get(worker_id)
         if reservation is None or reservation.run_id != run_id or reservation.releasing:
@@ -476,6 +482,13 @@ class WorkerManager:
             call_id, "computer.cli", {"run_id": run_id, "action": action, "observe": observe, "output": output},
             timeout,
         )
+
+    async def browser_frame(self, worker_id: str, run_id: str) -> bytes | None:
+        worker = self._get_worker(worker_id, run_id)
+        if worker.capabilities.get("environment") != "cloud-browser" or worker.capabilities.get("browser_view") is not True:
+            return None
+        result = await worker.request(secrets.token_hex(16), "browser.frame", {"run_id": run_id}, 5)
+        return result.get("image") if result.get("mime_type") == "image/jpeg" else None
 
     async def stage_artifact(self, worker_id: str, run_id: str, path: str, content: bytes) -> None:
         if not isinstance(content, bytes) or len(content) > MAX_ARTIFACT_FILE_BYTES:
