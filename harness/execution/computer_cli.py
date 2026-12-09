@@ -1,4 +1,4 @@
-"""Parse the server-routed computer command without invoking a shell."""
+"""Parse server-routed browser and computer commands without invoking a shell."""
 
 from __future__ import annotations
 
@@ -10,31 +10,48 @@ from urllib.parse import urlsplit
 from harness.artifacts.files import workspace_path
 from workers.common.actions import SCROLL_DIRECTIONS
 
-COMPUTER_HELP = """Usage: harness computer [--target browser|desktop] COMMAND [ARGS] [--observe]
-
+_SCREEN_COMMANDS = """\
   screenshot [--output PATH]                 Capture the screen and optionally save it in the workspace.
   observe                                   Capture the current view.
   screen-info                               Show the screen or viewport dimensions.
   click|double-click|right-click X Y          Click a coordinate.
-  click|double-click|right-click --selector CSS
   move X Y                                  Move the pointer.
   drag X Y END_X END_Y                       Drag between coordinates.
-  type TEXT [--selector CSS]                 Enter text.
-  key KEY [--selector CSS]                   Press a named key or shortcut, such as Control+L.
+  type TEXT                                 Enter text.
+  key KEY                                   Press a named key or shortcut, such as Control+L.
   scroll DIRECTION AMOUNT [--x X --y Y]       Scroll up, down, left, or right by pixels.
+"""
+
+_BROWSER_COMMANDS = """\
+  click|double-click|right-click --selector CSS
+  type TEXT [--selector CSS]                 Enter text.
+  key KEY [--selector CSS]                   Press a named key or shortcut.
   navigate URL                              Navigate the browser to an HTTP or HTTPS URL.
   download X Y [--path PATH]                  Download by clicking a coordinate.
   download --selector CSS [--path PATH]      Download by clicking a browser element.
   upload --selector CSS PATH                 Upload a workspace file through a browser element.
-
-Use --observe after a command to capture the resulting view. Selectors, navigation, and
-browser file transfers use the browser target. Omit --target elsewhere to use the run's
-default target. Paths are relative to the run workspace. Screenshot output accepts PNG,
-JPEG, and WebP. Quote text, selectors, and URLs with shell metacharacters. Submit each
-computer command separately. Use -- before a positional argument beginning with --.
 """
 
-_INVOCATION = re.compile(r"\A[ \t]*harness[ \t]+computer(?=$|[^\w./-])")
+_GUI_OPTIONS = """Use --observe to capture the resulting view. Paths are relative to the run workspace.
+Screenshot output accepts PNG, JPEG, and WebP. Quote text, selectors, and URLs with shell
+metacharacters. Submit each command separately. Use -- before a positional argument beginning with --.
+"""
+
+COMPUTER_HELP = f"""Usage: harness computer [--target browser|desktop] COMMAND [ARGS] [--observe]
+
+{_SCREEN_COMMANDS}{_BROWSER_COMMANDS}
+Use harness browser for web pages. For runs that select an environment per tool, computer
+controls the local desktop by default. Pinned runs default to their own environment.
+{_GUI_OPTIONS}"""
+
+BROWSER_HELP = f"""Usage: harness browser COMMAND [ARGS] [--observe]
+
+{_SCREEN_COMMANDS}{_BROWSER_COMMANDS}
+Control the run's private Chromium page. It shares a workspace with Bash in runs that
+select an environment per tool.
+{_GUI_OPTIONS}"""
+
+_INVOCATION = re.compile(r"\A[ \t]*harness[ \t]+(computer|browser)(?=$|[^\w./-])")
 _POINT_KEYS = ("x", "y", "end_x", "end_y")
 _CLICKS = {"click", "double-click", "right-click"}
 _BROWSER_ONLY = {"navigate", "download", "upload"}
@@ -52,7 +69,7 @@ _OPTIONS = {
 _COMMANDS = {*_OPTIONS, "observe", "screen-info", "move", "drag", "navigate"}
 _FLAGS = {"help", "observe"}
 _VALUE_OPTIONS = {"target", "selector", "output", "path", "x", "y"}
-_LITERAL_ERROR = "Use one literal harness computer command without shell expansions, pipes, or redirects."
+_LITERAL_ERROR = "Use one literal GUI command without shell expansions, pipes, or redirects."
 
 
 @dataclass(frozen=True)
@@ -60,6 +77,7 @@ class ComputerCommand:
     action: dict | None
     observe: bool = False
     output: str | None = None
+    entrypoint: str = "computer"
 
 
 def _literal_words(command: str) -> list[str]:
@@ -168,24 +186,30 @@ def _url(value: str) -> str:
 
 
 def parse_computer_command(command: str) -> ComputerCommand | None:
-    """Return a typed GUI request only for the literal standalone computer CLI."""
+    """Return a typed GUI request only for a literal standalone invocation."""
     command = command.strip(" \t\r\n")
-    if not _INVOCATION.match(command):
+    invocation = _INVOCATION.match(command)
+    if not invocation:
         return None
+    entrypoint = invocation[1]
     if len(command.encode("utf-8")) > 128 * 1024:
         raise ValueError("Computer command is too long.")
     words = _literal_words(command)
-    if words[:2] != ["harness", "computer"]:
+    if words[:2] != ["harness", entrypoint]:
         raise ValueError(_LITERAL_ERROR)
     values, options = _arguments(words[2:])
     if options.pop("help", False) or not values or values == ["help"]:
-        return ComputerCommand(action=None)
+        return ComputerCommand(action=None, entrypoint=entrypoint)
     name, *args = values
     if name not in _COMMANDS:
-        raise ValueError(f"Unknown computer command: {name}. Run harness computer --help.")
+        raise ValueError(f"Unknown {entrypoint} command: {name}. Run harness {entrypoint} --help.")
     target = options.pop("target", None)
     if target is not None and target not in {"browser", "desktop"}:
         raise ValueError("Computer target must be browser or desktop.")
+    if entrypoint == "browser":
+        if target == "desktop":
+            raise ValueError("Harness browser operates the private browser. Use harness computer for the desktop.")
+        target = "browser"
     observe = bool(options.pop("observe", False))
     extra = options.keys() - _OPTIONS.get(name, set())
     if extra:
@@ -250,4 +274,4 @@ def parse_computer_command(command: str) -> ComputerCommand | None:
             raise ValueError("Upload requires --selector CSS.")
         _expect(name, args, 0 if "path" in options else 1, "--selector CSS PATH")
         action["path"] = _path(options["path"] if "path" in options else args[0])
-    return ComputerCommand(action=action, observe=observe, output=output)
+    return ComputerCommand(action=action, observe=observe, output=output, entrypoint=entrypoint)

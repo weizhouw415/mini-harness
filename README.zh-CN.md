@@ -17,12 +17,11 @@
 在 macOS 上使用 Python 3.11+，从仓库根目录运行。
 
 ```bash
-harness_venv="$HOME/.mini-harness/venv"
-python3 -m venv "$harness_venv"
-source "$harness_venv/bin/activate"
-python -m pip install '.[desktop]'
-mini-harness local
+python3 -m venv .venv && .venv/bin/python -m pip install -e '.[desktop]'
+.venv/bin/mini-harness local
 ```
+
+安装一次后，日常启动只运行第二行。
 
 启动器会启用本机桌面控制和 Bash。在「设置」中配置 OpenAI 兼容的模型后，就可以发送任务。 [本地 Web UI](http://127.0.0.1:8000/)
 
@@ -48,7 +47,7 @@ flowchart TD
     class Worker worker
 ```
 
-同一个 Run 绑定一个 Worker 和工作区。Agent 可通过 `harness computer` 操作界面、`harness view` 检查产物、`harness register` 交付文件。
+Agent 用 `harness browser` 操作网页，用 `harness computer` 操作本机桌面。浏览器与 Bash 共用任务工作区，Web 页面可以查看 Agent 打开的内置浏览器。Agent 可通过 `harness view` 检查产物，通过 `harness register` 交付文件。
 
 ## 文档
 

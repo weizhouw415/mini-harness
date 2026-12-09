@@ -14,7 +14,7 @@ from harness.api.server import create_app
 from harness.config import Settings
 from harness.execution.protocol import ARTIFACT_CHUNK_BYTES, decode
 from harness.execution.router import WorkerConnection, WorkerManager, WorkerUnavailable
-from tests.harness_support import wait_for_run
+from tests.harness_support import eventually, tool_call, wait_for_run
 from workers.common.transport import _Runtime
 from workers.desktop.worker import WorkerBackend
 
@@ -57,6 +57,69 @@ class WorkerRoutingTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(await self.manager.acquire(None, "run-1", "ws-1"), browser)
         disabled.request.assert_not_awaited()
+
+    async def test_tool_routing_keeps_browser_workspace_when_desktop_is_unavailable(self):
+        browser = self.connect("cloud", "cloud-browser")
+        browser.capabilities.update(bash=True, computer_cli=True, browser_view=True,
+                                    computer_targets={"browser": ["navigate"]})
+        jpeg = BytesIO()
+        Image.new("RGB", (8, 8), "purple").save(jpeg, format="JPEG")
+
+        async def browser_request(call_id, method, params, timeout):
+            if method == "browser.frame":
+                return {"image": jpeg.getvalue(), "mime_type": "image/jpeg"}
+            return {}
+
+        browser.request.side_effect = browser_request
+
+        async def complete(messages, tools):
+            if any(message["role"] == "tool" for message in messages):
+                return {"content": "Done"}
+            reply = tool_call("browser", "bash", {"command": "harness browser navigate https://example.test"})
+            for name, command in (("desktop", "harness computer click 200 150"), ("shell", "pwd")):
+                reply["tool_calls"].extend(tool_call(name, "bash", {"command": command})["tool_calls"])
+            return reply
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Settings(data_dir=Path(directory), api_token="test-token"),
+                             worker_manager=self.manager, llm=SimpleNamespace(complete=complete))
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+                headers={"Authorization": "Bearer test-token"},
+            ) as client:
+                run = (await client.post("/v1/runs", json={
+                    "task": "Open a website, then operate the local desktop.",
+                    "route_by_tool": True, "approval_mode": "auto",
+                })).raise_for_status().json()
+                path = f"/v1/runs/{run['id']}"
+                paused = await wait_for_run(client, run["id"], "paused")
+                self.assertEqual(paused["status"], "paused")
+                self.assertEqual(paused["worker_id"], "cloud")
+                self.assertIsNone(paused["desktop_worker_id"])
+                frame = (await client.get(path + "/browser")).raise_for_status()
+                self.assertEqual(frame.headers["X-Browser-Frame"], "live")
+                self.assertEqual(frame.content, jpeg.getvalue())
+                self.assertEqual((await client.get(path + "/browser", headers={"Authorization": ""})).status_code, 401)
+
+                desktop = self.connect("mac", "macos-desktop")
+                desktop.capabilities.update(computer_cli=True, computer_targets={"desktop": ["click"]})
+                (await client.post(path + "/resume")).raise_for_status()
+                completed = await wait_for_run(client, run["id"], "completed")
+                self.assertEqual(completed["output"], "Done")
+                self.assertEqual(completed["desktop_worker_id"], "mac")
+                await eventually(lambda: all(not worker["run_id"] for worker in self.manager.list_workers()))
+                frame = (await client.get(path + "/browser")).raise_for_status()
+                self.assertEqual(frame.headers["X-Browser-Frame"], "final")
+                self.assertEqual(frame.content, jpeg.getvalue())
+
+        browser_calls = [(item.args[1], item.args[2]) for item in browser.request.await_args_list]
+        desktop_calls = [(item.args[1], item.args[2]) for item in desktop.request.await_args_list]
+        self.assertEqual([params["action"]["action"] for method, params in browser_calls if method == "computer.cli"],
+                         ["navigate"])
+        self.assertEqual([params["command"] for method, params in browser_calls if method == "bash.execute"], ["pwd"])
+        self.assertEqual([params["action"]["target"] for method, params in desktop_calls if method == "computer.cli"],
+                         ["desktop"])
+        self.assertNotEqual(browser_calls[0][1]["workspace_id"], desktop_calls[0][1]["workspace_id"])
 
     async def test_targeted_page_runs_can_generate_concurrently(self):
         self.connect("desktop", "macos-desktop")

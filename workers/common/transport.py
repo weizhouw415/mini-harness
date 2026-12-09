@@ -93,6 +93,11 @@ class _Runtime:
         run_id = params.get("run_id")
         if not is_identifier(run_id):
             raise ValueError("Invalid run ID")
+        if method == "browser.frame":
+            frame = getattr(self.backend, "browser_frame", None)
+            if frame is None or self.active_run is None or self.active_run["run_id"] != run_id:
+                return {}
+            return await frame(run_id)
         if method == "run.close" and self.active_run and self.active_run["run_id"] == run_id:
             # Interrupt the backend call before waiting on the lock held by that call.
             for operation, owner in self.operations.items():

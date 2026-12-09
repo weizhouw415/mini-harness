@@ -46,14 +46,17 @@
         <svg class="icon conversation-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.6-3.6A7.5 7.5 0 1 1 20 11.5Z"/></svg>
         <strong id="title">新对话</strong>
       </div>
-      <span id="status" role="status"></span>
+      <div class="conversation-actions">
+        <button id="open-browser" type="button" aria-controls="browser-panel" aria-expanded="false" hidden>浏览器</button>
+        <span id="status" role="status"></span>
+      </div>
     </header>
     <div id="notice" role="alert" hidden></div>
     <section id="scroll" aria-label="任务与运行轨迹" tabindex="0">
       <div id="empty" class="empty">
         <img class="mark hero-mark" src="/ui/logo.svg" width="58" height="58" alt="">
         <h1>今天想完成什么？</h1>
-        <p>描述你的任务，Mini Harness 会在选定的 Worker 上执行。</p>
+        <p>描述你的任务，Mini Harness 会按需操作浏览器或本机桌面。</p>
         <button id="example" type="button">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M3.5 9.5h17M7 7.25h.01m3 0h.01"/></svg>
           打开 example.com，截图并告诉我页面标题
@@ -106,14 +109,6 @@
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 13.5 6.6-6.6a2.4 2.4 0 0 1 3.4 3.4l-8.5 8.5a4.1 4.1 0 0 1-5.8-5.8l8.7-8.7"/></svg>
           </button>
           <label class="select-control">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="12" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
-            <select id="worker" aria-label="选择执行方式" title="用于下一次发送">
-              <option value="auto" selected>自动选择</option>
-              <option value="desktop">桌面</option>
-              <option value="browser">云端浏览器</option>
-            </select>
-          </label>
-          <label class="select-control">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s7-3.5 7-10V5l-7-3-7 3v7c0 6.5 7 10 7 10Z"/><path d="m9 12 2 2 4-4"/></svg>
             <select id="approval-mode" aria-label="审批模式" aria-describedby="approval-hint">
               <option value="manual">完全手动</option>
@@ -129,7 +124,21 @@
       <div class="composer-hints"><span id="approval-hint"></span><span id="typing-hint"><kbd>Enter</kbd> 发送 <span class="hint-separator">·</span> <kbd>Shift+Enter</kbd> 换行</span></div>
     </form>
   </main>
-  <div id="file-panel-scrim" aria-hidden="true" hidden></div>
+  <div id="side-panel-scrim" aria-hidden="true" hidden></div>
+  <aside id="browser-panel" aria-labelledby="browser-panel-title" hidden>
+    <header class="file-panel-toolbar">
+      <h2 class="file-panel-label" id="browser-panel-title">内置浏览器</h2>
+      <div class="file-panel-actions">
+        <button id="close-browser" type="button" aria-label="关闭浏览器面板" title="关闭浏览器面板">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+    </header>
+    <div class="browser-panel-body">
+      <p id="browser-frame-status" role="status"></p>
+      <img id="browser-frame" alt="内置浏览器的页面画面" hidden>
+    </div>
+  </aside>
   <aside id="file-panel" aria-labelledby="file-panel-title" hidden>
     <header class="file-panel-toolbar">
       <div class="file-panel-label">

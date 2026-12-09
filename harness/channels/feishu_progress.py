@@ -77,12 +77,13 @@ def _computer_detail(args: dict) -> str:
 
 def _call_detail(call: dict) -> str:
     args = call["arguments"]
-    if call["tool"] == "computer_use" and args.get("action") == "type":
+    gui = call["tool"] in {"browser_use", "computer_use"}
+    if gui and args.get("action") == "type":
         return "输入文本"
     command = call.get("command") or args.get("command")
     if isinstance(command, str) and (preview := _one_line(command)):
         return preview
-    if call["tool"] == "computer_use":
+    if gui:
         return _one_line(_computer_detail(args))
     return "执行工具"
 

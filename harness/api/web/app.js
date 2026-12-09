@@ -20,11 +20,11 @@ const actionLabels = {
   allow: ["approving", "正在提交审批"],
   deny: ["approving", "正在提交审批"],
 };
-const approvalToolNames = { bash: "终端命令", computer_use: "界面操作" };
-const computerTargetNames = { browser: "后台浏览器", desktop: "当前桌面" };
+const approvalToolNames = { bash: "终端命令", browser_use: "浏览器操作", computer_use: "界面操作" };
+const computerTargetNames = { browser: "内置浏览器", desktop: "当前桌面" };
+const guiTools = new Set(["browser_use", "computer_use"]);
 const actionButtons = [...document.querySelectorAll("[data-action]")];
 const idPattern = /^[a-f0-9]{32}$/;
-const workerNames = { desktop: "桌面", browser: "云端浏览器" };
 const approvalHints = {
   manual: "每次工具调用都等你确认",
   auto: "日常操作自动通过，rm -rf 等高风险命令需确认",
@@ -52,12 +52,12 @@ let scrollToLatest = false;
 let conversationLoading = false;
 const turns = new Map();
 let filePreview = null;
-const filePanelOverlay = matchMedia("(max-width: 1120px)");
+let browserPreview = null;
+const sidePanelOverlay = matchMedia("(max-width: 1120px)");
 let revision = 0;
 let overviewPolling = false;
 let detailRevision = -1;
 let historyKey = "";
-const readyWorkers = new Set();
 const urls = new Set();
 const visibleHistoryTurns = new IntersectionObserver((entries) => {
   for (const { target, isIntersecting } of entries) {
@@ -101,7 +101,7 @@ function requestErrorMessage(path, status, data) {
     // Only show known field names and fixed messages, never server-provided input values.
     const fields = new Set(["name", "model", "base_url", "api_key", "view", "register", "computer_use", "enabled", "automatic", "personal",
       "app_id", "app_secret", "allowed_open_ids",
-      "task", "worker_id", "worker_target", "approval_mode", "session_id", "upload_ids", "command", "timeout"]);
+      "task", "route_by_tool", "approval_mode", "session_id", "upload_ids", "command", "timeout"]);
     const field = (Array.isArray(details[0].loc) ? details[0].loc : []).find((part) => fields.has(part));
     const kind = String(details[0].type || "");
     const reason = kind === "missing" ? "缺少必填内容" :
@@ -203,11 +203,6 @@ function pendingApprovalMode() {
   return Boolean(run && approvalUpdates.has(run.id));
 }
 
-function workerAvailable() {
-  const target = $("worker").value;
-  return target === "auto" ? readyWorkers.size > 0 : readyWorkers.has(target);
-}
-
 function setText(node, content) {
   if (node.textContent !== content) node.textContent = content;
 }
@@ -216,7 +211,7 @@ function updateSendControl() {
   const pending = Boolean(pendingSubmission());
   const button = $("send");
   button.disabled = conversation.channel === "feishu" ||
-    !($("task").value.trim() || conversation.files.length) || !workerAvailable() || pending ||
+    !($("task").value.trim() || conversation.files.length) || pending ||
     (!conversation.key.startsWith("draft/") && !run) || active.has(run?.status) || Boolean(pendingAction());
   button.setAttribute("aria-busy", String(pending));
   button.setAttribute("aria-label", pending ? "正在发送" : "发送消息");
@@ -243,12 +238,14 @@ function showRunControls() {
   status.dataset.state = state;
   status.hidden = !label;
   setText(status, label);
+  $("open-browser").hidden = !run;
+  if (browserPreview && browserPreview.runId !== run?.id) closeBrowserPanel(false);
   const approval = run?.approval;
   $("approval").hidden = !approval || run.status !== "awaiting_approval";
   const tool = approval?.tool;
   const toolName = Object.hasOwn(approvalToolNames, tool) ? approvalToolNames[tool] : tool || "";
   const args = approval?.arguments;
-  const target = tool === "computer_use" ? computerTargetName(args) : "";
+  const target = guiTools.has(tool) ? computerTargetName(args) : "";
   const desktopInput = target && args.target === "desktop"
     && ["click", "double_click", "right_click", "move", "drag", "type", "press", "key", "scroll"].includes(args.action);
   const toolDetails = [toolName, target, desktopInput ? "会使用鼠标或键盘" : ""].filter(Boolean);
@@ -296,6 +293,7 @@ function select(hash, initial = null) {
   for (const url of urls) URL.revokeObjectURL(url);
   urls.clear();
   closeFilePanel(false);
+  closeBrowserPanel(false);
   visibleHistoryTurns.disconnect();
   turns.clear();
   $("turns").replaceChildren();
@@ -353,21 +351,7 @@ function showHistory() {
 }
 
 function showWorkers(workers) {
-  const online = workers.filter((worker) => worker.connected);
-  connection(online.length);
-  const desktops = workers.filter((worker) => ["macos-desktop", "windows-desktop"].includes(worker.environment)
-    && worker.capabilities?.computer === true);
-  const browsers = workers.filter((worker) => worker.environment === "cloud-browser");
-  const workerSelect = $("worker");
-  readyWorkers.clear();
-  for (const [mode, candidates] of Object.entries({ desktop: desktops, browser: browsers })) {
-    const ready = candidates.some((worker) => worker.connected && !worker.run_id);
-    if (ready) readyWorkers.add(mode);
-    const availability = ready ? "" : candidates.some((worker) => worker.connected) ? "（忙碌）" : "（离线）";
-    const option = [...workerSelect.options].find((item) => item.value === mode);
-    setText(option, workerNames[mode] + availability);
-  }
-  updateSendControl();
+  connection(workers.filter((worker) => worker.connected).length);
 }
 
 async function showScreenshot(container, name, id) {
@@ -434,27 +418,27 @@ function releaseFilePreview() {
   filePreview = null;
 }
 
-function syncFilePanelMode() {
-  const panel = $("file-panel");
-  const overlay = filePanelOverlay.matches && !panel.hidden;
+function syncSidePanelMode() {
+  const panel = browserPreview ? $("browser-panel") : $("file-panel");
+  const overlay = sidePanelOverlay.matches && !panel.hidden;
   $("sidebar").inert = overlay;
   document.querySelector("main").inert = overlay;
-  $("file-panel-scrim").hidden = !overlay;
+  $("side-panel-scrim").hidden = !overlay;
   if (overlay) {
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-modal", "true");
-    if (!panel.contains(document.activeElement)) $("close-file").focus({ preventScroll: true });
+    if (!panel.contains(document.activeElement)) panel.querySelector("button:last-child").focus({ preventScroll: true });
   } else {
     panel.removeAttribute("role");
     panel.removeAttribute("aria-modal");
   }
 }
 
-function toggleFilePanel(open) {
+function toggleSidePanel(id, open) {
   preserveScroll(() => {
-    $("file-panel").hidden = !open;
-    document.body.classList.toggle("file-panel-open", open);
-    syncFilePanelMode();
+    $(id).hidden = !open;
+    document.body.classList.toggle("side-panel-open", open);
+    syncSidePanelMode();
     resizeComposer();
   });
 }
@@ -465,11 +449,72 @@ function closeFilePanel(restoreFocus = true) {
   releaseFilePreview();
   $("file-preview").replaceChildren();
   $("file-version").replaceChildren();
-  toggleFilePanel(false);
+  toggleSidePanel("file-panel", false);
   if (restoreFocus) (trigger.getClientRects().length ? trigger : $("scroll")).focus({ preventScroll: true });
 }
 
+function closeBrowserPanel(restoreFocus = true) {
+  if (!browserPreview) return;
+  clearTimeout(browserPreview.timer);
+  if (browserPreview.url) URL.revokeObjectURL(browserPreview.url);
+  browserPreview = null;
+  $("browser-frame").removeAttribute("src");
+  $("browser-frame").hidden = true;
+  $("open-browser").setAttribute("aria-expanded", "false");
+  toggleSidePanel("browser-panel", false);
+  if (restoreFocus) $("open-browser").focus({ preventScroll: true });
+}
+
+async function refreshBrowserFrame(preview) {
+  if (browserPreview !== preview) return;
+  let refresh = true;
+  if (!document.hidden) {
+    try {
+      const response = await request(`/v1/runs/${preview.runId}/browser`, { timeout: 7000 });
+      const frame = response.status === 204 ? null : await response.blob();
+      if (browserPreview !== preview) return;
+      if (frame) {
+        const image = $("browser-frame");
+        const previous = preview.url;
+        preview.url = URL.createObjectURL(frame);
+        image.src = preview.url;
+        image.hidden = false;
+        if (previous) URL.revokeObjectURL(previous);
+        refresh = response.headers.get("X-Browser-Frame") !== "final";
+        setText($("browser-frame-status"), refresh ? "实时画面" : "本轮最后一帧");
+      } else if (active.has(run?.status)) {
+        setText($("browser-frame-status"), preview.url ? "等待下一帧…" : "等待 Agent 打开网页…");
+      } else {
+        refresh = preview.emptyChecks++ < 2;
+        setText($("browser-frame-status"), preview.url ? "本轮最后一帧" : "本轮没有可显示的浏览器画面");
+      }
+    } catch (error) {
+      if (browserPreview !== preview) return;
+      setText($("browser-frame-status"), "浏览器画面读取失败 · " + error.message);
+      refresh = active.has(run?.status);
+    }
+  }
+  if (refresh && browserPreview === preview) preview.timer = setTimeout(() => refreshBrowserFrame(preview), 1500);
+}
+
+function openBrowserPanel() {
+  if (!run) return;
+  if (browserPreview) {
+    closeBrowserPanel();
+    return;
+  }
+  closeFilePanel(false);
+  const preview = { runId: run.id, emptyChecks: 0 };
+  browserPreview = preview;
+  $("open-browser").setAttribute("aria-expanded", "true");
+  setText($("browser-frame-status"), "正在读取浏览器画面…");
+  toggleSidePanel("browser-panel", true);
+  $("close-browser").focus({ preventScroll: true });
+  void refreshBrowserFrame(preview);
+}
+
 async function showFile(file, runId, trigger, { localFile, versions = [file] } = {}) {
+  closeBrowserPanel(false);
   const moveFocus = filePreview?.trigger !== trigger;
   releaseFilePreview();
   const preview = { file, runId, trigger, localFile, versions };
@@ -492,7 +537,7 @@ async function showFile(file, runId, trigger, { localFile, versions = [file] } =
   $("download-file").disabled = false;
   content.dataset.kind = type.startsWith("image/") ? "image" : type || "file";
   content.replaceChildren(element("p", type ? "正在读取预览…" : "下载原件后查看文件内容。", "file-preview-note"));
-  if ($("file-panel").hidden) toggleFilePanel(true);
+  if ($("file-panel").hidden) toggleSidePanel("file-panel", true);
   content.parentElement.scrollTop = 0;
   if (moveFocus) $("close-file").focus({ preventScroll: true });
   if (!type) return;
@@ -728,7 +773,7 @@ function refreshTraceStep(step, status) {
   const action = Object.hasOwn(traceActions, args.action) ? traceActions[args.action] : "操作电脑";
   const target = computerTargetName(args);
   const computerTitle = target ? target + " · " + action : action;
-  step.title.textContent = step.tool === "bash" ? "执行命令" : step.tool === "computer_use" ? computerTitle : step.tool || "工具操作";
+  step.title.textContent = step.tool === "bash" ? "执行命令" : guiTools.has(step.tool) ? computerTitle : step.tool || "工具操作";
   step.caption.textContent = result.error || args.command || args.url || args.path || args.key || args.selector
     || result.title || result.url || result.path || "";
   step.caption.hidden = !step.caption.textContent;
@@ -985,8 +1030,9 @@ function appendEvents(view, events, id) {
       view.skillReviewPending = ["queued", "running"].includes(data.status);
       view.skillReview.hidden = false;
       view.skillReview.textContent = (labels[data.status] || "技能复盘") + (data.name ? "：" + data.name : "") + (data.reason ? " · " + data.reason : "");
-    } else if (type === "worker_bound") {
-      addTraceEntry(view, "screen", "已连接 Worker", data.worker_id, event.created_at);
+    } else if (type === "worker_bound" || type === "desktop_bound") {
+      const target = data.capabilities?.environment === "cloud-browser" ? "内置浏览器环境" : "本机桌面环境";
+      addTraceEntry(view, "screen", "已连接" + target, data.worker_id, event.created_at);
     } else if (type === "model_retry") {
       view.generation?.reasoningRow?.entry.remove();
       view.generation?.update?.entry.remove();
@@ -1924,7 +1970,7 @@ $("composer").addEventListener("submit", async (event) => {
   }
   revision++;
   const body = {
-    task, worker_target: $("worker").value,
+    task, route_by_tool: true,
     session_id: origin.key.startsWith("session/") ? origin.key.slice("session/".length) : null,
     approval_mode: $("approval-mode").value,
   };
@@ -2060,6 +2106,9 @@ document.addEventListener("keydown", (event) => {
   if (filePreview) {
     event.preventDefault();
     closeFilePanel();
+  } else if (browserPreview) {
+    event.preventDefault();
+    closeBrowserPanel();
   } else if ($("sidebar").classList.contains("open")) {
     closeSidebar();
   }
@@ -2082,7 +2131,8 @@ $("approval-mode").addEventListener("change", () => {
   if (submission) submission.approvalMode = mode;
   else if (active.has(run?.status)) void updateApprovalMode(conversation, run.id, mode);
 });
-$("worker").addEventListener("change", updateSendControl);
+$("open-browser").addEventListener("click", openBrowserPanel);
+$("close-browser").addEventListener("click", () => closeBrowserPanel());
 $("attach").addEventListener("click", () => $("attachment-input").click());
 $("attachment-input").addEventListener("change", (event) => {
   const input = event.target;
@@ -2107,8 +2157,8 @@ $("attachment-input").addEventListener("change", (event) => {
   updateSendControl();
 });
 $("close-file").addEventListener("click", () => closeFilePanel());
-$("file-panel-scrim").addEventListener("click", () => closeFilePanel());
-filePanelOverlay.addEventListener("change", syncFilePanelMode);
+$("side-panel-scrim").addEventListener("click", () => browserPreview ? closeBrowserPanel() : closeFilePanel());
+sidePanelOverlay.addEventListener("change", syncSidePanelMode);
 $("file-version").addEventListener("change", (event) => {
   const preview = filePreview;
   if (!preview) return;

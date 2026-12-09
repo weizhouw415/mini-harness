@@ -157,6 +157,12 @@ class BrowserController:
             return {"path": path.relative_to(workspace).as_posix(), "size": path.stat().st_size}
         return {"ok": True}
 
+    async def frame(self, session: BrowserSession) -> dict:
+        page = session.page
+        if page is None or page.is_closed():
+            return {}
+        return {"image": await page.screenshot(type="jpeg", quality=75, timeout=3_000), "mime_type": "image/jpeg"}
+
     @staticmethod
     async def close_session(session: BrowserSession) -> None:
         context, session.context = session.context, None

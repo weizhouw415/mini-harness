@@ -40,7 +40,14 @@ Docker 中的 Worker 串行处理 Run，每次创建新的工作目录与 Chromi
 
 桌面和云端浏览器都支持截图、单击、双击、右键点击、移动指针、拖动、输入文本、按键和滚动。滚动量单位为像素，Windows 桌面会换算为近似的滚轮步数。
 
-在 Run 的 Bash 工具中，每次提交一条独立的 `harness computer` 命令。Harness 解析参数后按具体界面动作审批，再调用同一 Worker 的图形后端。
+网页和 CLI 默认由 Agent 按命令选择环境。`harness browser` 控制 Harness 的无头 Chromium，`harness computer` 控制本机桌面。每条命令单独提交到 Bash 工具，Harness 在执行图形动作前应用当前审批模式。
+
+```bash
+harness browser --help
+harness browser navigate https://example.com --observe
+harness browser click --selector '#details' --observe
+harness browser screenshot --output browser.png
+```
 
 ```bash
 harness computer --help
@@ -53,6 +60,6 @@ harness computer key Ctrl+S
 harness computer scroll down 500
 ```
 
-`--observe` 会在动作后返回截图。`screenshot --output` 同时保存一份到工作区，后续 Bash 调用可用 `harness view screen.png` 查看。云端浏览器还支持 `navigate`、元素选择器和工作区文件上传下载。
+`--observe` 会在动作后返回截图。`screenshot --output` 同时保存一份到对应工作区。浏览器支持元素选择器和上传下载，文件可在同一轮用 Bash 处理，或通过 `harness view` 预览。本机桌面独立操作当前应用，拥有自己的临时目录。固定到一个 Worker 的 API 调用继续在该工作区内执行。
 
 自动审批会放行 Worker 支持的界面操作。桌面 Bash 与 GUI 由 Worker 分别授权，启用桌面 Bash 后，Shell 命令以当前操作系统账号执行。
