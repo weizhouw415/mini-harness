@@ -22,7 +22,7 @@ Docker Compose 的 Worker 共用 `/skills` 卷。独立 Worker 可通过 `MINI_W
 
 任务开始时会根据用户请求检索相关记忆。模型需要查看更多信息时，可以在 Bash 中单独执行 `harness memory search QUERY`、`harness memory get ID` 或 `harness memory source ID`。用户明确要求记住或忘记时，模型也可以通过 `harness memory remember KEY VALUE` 和 `harness memory forget ID` 操作。自动提取会在 Run 成功结束后读取用户输入，使用当前配置的模型提出候选，并通过持久化任务队列处理。提取发生在后台，后续会话开始时任务可能还在处理。检索使用精确文本、SQLite 全文索引和中文短词匹配。
 
-`harness memory profile` 展示当前可访问的偏好。启用记忆后，长任务达到上下文阈值时会生成工作检查点并保留原始运行记录。后台每天整理可追溯的相似记忆，处理带到期时间的短期记忆，并为复杂任务生成情景摘要。自动提取和整理会调用当前配置的模型，产生额外请求。
+`harness memory profile` 展示当前可访问的偏好。长任务达到上下文阈值时会生成工作检查点并保留原始运行记录，该机制不依赖记忆开关，详见[上下文压缩](usage.md#上下文压缩)。后台每天整理可追溯的相似记忆，处理带到期时间的短期记忆，并为复杂任务生成情景摘要。自动提取和整理会调用当前配置的模型，产生额外请求。
 
 CLI 管理命令需要 `HARNESS_API_TOKEN` 和已有 Session ID。`remember` 对同一范围、类型和键更新记忆，可通过 `--expected-version` 检查当前版本。个人范围需要先在设置中启用。
 

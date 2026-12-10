@@ -29,6 +29,10 @@ class UnsupportedImageInput(ModelError):
     """The provider explicitly rejected image input for this model."""
 
 
+class ContextOverflowError(ModelError):
+    """The provider rejected the prompt as longer than the model's context window."""
+
+
 @dataclass
 class ModelRetries:
     used: int = 0
@@ -91,6 +95,28 @@ def _rejects_image_input(error: object) -> bool:
         r"\b" + image + r"\s+(?:is|are)\s+not\s+supported\b",
         r"(?:不支持|无法处理|不能处理)\s*(?:图片|图像|视觉|多模态)"
         r"(?!(?:输入|内容)?(?:格式|大小|尺寸|分辨率|类型))(?:输入|内容)?",
+    ))
+
+
+def _exceeds_context(error: object) -> bool:
+    """Recognize a provider's explicit report that the prompt exceeds the context window."""
+    code = error.get("code") if isinstance(error, dict) else None
+    if isinstance(code, str) and re.search(
+            r"(?:context[_ ]?(?:length|window)|input[_ ]length)[_ ]?exceeded", code, re.IGNORECASE):
+        return True
+    message = error.get("message") if isinstance(error, dict) else error
+    if not isinstance(message, str):
+        return False
+    return any(re.search(pattern, message, re.IGNORECASE) for pattern in (
+        r"\bmaximum context length\b",
+        r"\bcontext[_ ](?:length|window|size)\b.{0,60}\b(?:exceed\w*|too\s+(?:long|large|big)|limit)\b",
+        r"\b(?:exceed\w*|surpass\w*)\b.{0,60}\bcontext\s+(?:length|window|size)\b",
+        r"\bprompt is too long\b",
+        r"\b(?:input|prompt|request|messages?)\b.{0,80}\btoo\s+(?:long|large)\b",
+        r"\breduce the length of the (?:input|prompt|messages?)\b",
+        r"\b(?:input|prompt)\b.{0,40}\btokens?\b.{0,60}\bexceed\w*\b",
+        r"(?:超出|超过).{0,16}(?:上下文|最大长度|token\s*(?:上限|限制))",
+        r"上下文(?:长度|窗口).{0,16}(?:超出|超过|限制|上限)",
     ))
 
 
@@ -256,6 +282,8 @@ async def _sse_events(response: httpx.Response) -> AsyncIterator[tuple[str, str]
 def _provider_failure(prefix: str, error: object) -> ModelError:
     detail = _error_detail(error)
     code = error.get("code") if isinstance(error, dict) else None
+    if _exceeds_context(error):
+        return ContextOverflowError(prefix + detail)
     if any(re.search(r"malformed[ _-]+tool[ _-]+call", value, re.I)
            for value in (detail, str(code))):
         return TransientModelError(prefix + detail)
@@ -377,6 +405,8 @@ class OpenAICompatible:
                             if (status in {400, 422} and _contains_image_input(messages)
                                     and _rejects_image_input(provider_error)):
                                 raise UnsupportedImageInput(f"Model service returned HTTP {status}.{detail}")
+                            if status in {400, 413} and _exceeds_context(provider_error):
+                                raise ContextOverflowError(f"Model service returned HTTP {status}.{detail}")
                             if status in {408, 429} or 500 <= status < 600:
                                 raise TransientModelError(f"Model service returned HTTP {status}.{detail}")
                             raise ModelError(f"Model service returned HTTP {status}.{detail}")

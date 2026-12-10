@@ -18,6 +18,7 @@ mini-harness workers
 mini-harness run '打开 https://example.com，截图并告诉我页面标题。' --wait
 mini-harness browser RUN_ID --output browser.jpg
 mini-harness trace RUN_ID
+mini-harness compact RUN_ID
 ```
 
 CLI 默认与网页一样按操作自动选择环境。需要固定到指定节点时仍可使用 `--worker WORKER_ID`，用 `--session SESSION_ID` 可以延续会话。所需环境忙碌或离线时任务会暂停，待环境可用后可用 `mini-harness resume RUN_ID` 继续。已经绑定的操作需要原 Worker 和原工作区。如果 Worker 进程重启并丢失工作区，请启动新 Run。断线发生在操作发出之后时，轨迹会记录结果未知，Agent 可以先观察再决定下一步。用 `mini-harness cancel RUN_ID` 取消并释放节点。
@@ -31,6 +32,16 @@ CLI 默认与网页一样按操作自动选择环境。需要固定到指定节�
 - **完全手动**需要确认每次工具调用。
 - **自动审批**直接放行日常终端命令和 Worker 支持的界面操作。识别到 `rm -rf`、磁盘格式化等高风险命令时等待确认。运行轨迹会记录审批理由。规则检查提交的命令，脚本内部的行为仍由 Worker 权限限制。
 - **完全允许**直接执行工具调用。Worker 自己的权限限制继续生效。
+
+## 上下文压缩
+
+模型上下文有限，长任务或延续旧会话时提示词可能超出模型窗口。Mini Harness 会自动压缩上下文并继续任务，而不是直接失败：
+
+- 会话历史超过上下文预算（`HARNESS_CONTEXT_CHARS`，默认 48000 字符）时，较早的 Run 会被摘要为压缩记录，当前 Run 的已完成步骤生成工作检查点。
+- 模型服务返回上下文超限错误时自动重试：先摘要历史，仍超限则进一步截断大型工具结果和图片预览，最多两次。原始运行记录始终保留，可在运行轨迹中查看。
+- 摘要持久保存，同一会话的后续 Run 直接复用，不会重复请求模型。
+
+也可以主动触发压缩：模型在 Bash 中执行单独的 `harness compact`，或在终端运行 `mini-harness compact RUN_ID`（对应 `POST /v1/runs/RUN_ID/compact`）。压缩在下一个模型步骤前生效，运行轨迹会显示「上下文已压缩」。已结束的任务不能压缩；失败后延续会话时，新 Run 会自动压缩旧历史。
 
 ## 上传附件与查看产物
 

@@ -1104,6 +1104,13 @@ function appendEvents(view, events, id) {
       view.generation?.update?.entry.remove();
       view.generation = null;
       addTraceEntry(view, "activity", "模型不支持图片输入", "已告知模型无法查看图片，任务将继续执行。", event.created_at);
+    } else if (type === "context_compaction") {
+      view.generation?.reasoningRow?.entry.remove();
+      view.generation?.update?.entry.remove();
+      view.generation = null;
+      const title = data.reason === "context_overflow" ? "上下文超限，已自动压缩" : "上下文已压缩";
+      const detail = data.truncate ? "已摘要历史记录并截断大型工具结果，任务继续执行。" : "已摘要较早的执行记录，完整历史仍保留在工作区。";
+      addTraceEntry(view, "activity", title, detail, event.created_at);
     } else if (data.call_id && traceCallEvents.has(type)) {
       recordTraceCall(view, event, id);
       if (type === "tool_call") {
