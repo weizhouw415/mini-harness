@@ -12,7 +12,7 @@ FastAPI 接口文档在 `/docs`。除健康检查和 Worker 握手外，请求�
 
 网页通过 `GET /v1/runs/{id}/browser/stream` 订阅实时画面。此接口返回 SSE 流，每条画面消息携带 Base64 编码的 JPEG，任务结束时发送 `end` 事件。
 
-API 调用方可在创建 Run 时传入 `"approval_mode": "auto"`，省略时沿用旧审批行为。未结束的网页 Run 可以用 `PATCH /v1/runs/{id}/approval-mode` 更改审批模式。`POST /v1/chat/completions` 提供非流式文本请求，长任务可通过返回的 Run ID 从核心接口继续查看。服务进程使用单个 Uvicorn 实例。
+API 调用方可在创建 Run 时传入 `"approval_mode": "auto"`，省略时沿用旧审批行为。未结束的网页 Run 可以用 `PATCH /v1/runs/{id}/approval-mode` 更改审批模式。`POST /v1/runs/{id}/compact` 为未结束的 Run 调度上下文压缩，返回 `202`，在下一个模型步骤前生效；已结束的 Run 返回 `409`。`POST /v1/chat/completions` 提供非流式文本请求，长任务可通过返回的 Run ID 从核心接口继续查看。服务进程使用单个 Uvicorn 实例。
 
 ### 文件上传与下载
 

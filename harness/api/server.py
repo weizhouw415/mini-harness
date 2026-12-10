@@ -701,6 +701,14 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     async def cancel_run(run_id: str):
         return await cancel_task(run_id)
 
+    @app.post("/v1/runs/{run_id}/compact", status_code=202, dependencies=control)
+    async def compact_run(run_id: str):
+        run = store.get(run_id)
+        if run["status"] not in {"queued", "running", "paused", "awaiting_approval"}:
+            raise Conflict("Only an active or paused run can schedule context compaction.")
+        store.event(run_id, "compaction_requested", {"source": "api"})
+        return run
+
     @app.post("/v1/chat/completions", dependencies=protected)
     async def chat(request: ChatRequest):
         if request.stream:

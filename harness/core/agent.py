@@ -10,9 +10,13 @@ from harness.artifacts.files import MAX_PREVIEWS
 from harness.artifacts.preview import preview
 from harness.config import Settings
 from harness.core.approval import ApprovalDecision, decide_approval
+from harness.core.compaction import (
+    compact_context, compaction_requested, is_compact_command, latest_compaction, run_compact_command,
+)
 from harness.core.context import DEFAULT_BASH_TIMEOUT, build_messages, build_tools, image_input_unavailable
 from harness.core.llm import (
-    LLM, ModelError, ModelRetries, OpenAICompatible, TransientModelError, UnsupportedImageInput, llm_for_provider,
+    LLM, ContextOverflowError, ModelError, ModelRetries, OpenAICompatible, TransientModelError, UnsupportedImageInput,
+    llm_for_provider,
 )
 from harness.core.multimodal import artifact_block, has_visual_result, persist_content
 from harness.execution.computer_cli import BROWSER_HELP, COMPUTER_HELP, parse_computer_command
@@ -171,7 +175,9 @@ class Agent:
             self._check_capabilities(capabilities, enabled)
         directory = self.store.directory / "artifacts" / run_id
         previous = self.store.previous(run["session_id"], run_id)
+        previous_size = len(json.dumps(previous, ensure_ascii=False))
         memory_ids = None
+        overflow_retries = 0
         await self._prepare_uploads(run, capabilities, stage=routed_workers is None)
         while True:
             events = self.store.events(run_id, include_deltas=False)
@@ -191,10 +197,13 @@ class Agent:
                 events = self.store.events(run_id, include_deltas=False)
             if len(turns) >= self.settings.max_steps:
                 raise ModelError("Maximum number of model steps reached.")
+            checkpoint = await working_checkpoint(run, events, self.settings.context_chars, llm, self.store)
+            compaction = latest_compaction(events)
+            if compaction_requested(events) or (compaction is None and previous_size > self.settings.context_chars):
+                reason = "requested" if compaction_requested(events) else "budget"
+                compaction = await compact_context(run, events, previous, llm, self.store, reason=reason)
             memories = []
-            checkpoint = None
             if self.memory_store and self.memory_config and self.memory_config.values["enabled"]:
-                checkpoint = await working_checkpoint(run, events, self.settings.context_chars, llm, self.store)
                 personal = self.memory_config.values["personal"]
                 if memory_ids is None:
                     snapshot = next((event["data"] for event in events if event["type"] == "memory_snapshot"), None)
@@ -233,9 +242,16 @@ class Agent:
                                       file_path=lambda identifier: self.store.run_file(run_id, identifier)[1],
                                       cli_capabilities=enabled, memories=memories,
                                       memory_enabled=bool(self.memory_config and self.memory_config.values["enabled"]),
-                                      working_checkpoint=checkpoint, skill_directory=skill_directory)
+                                      working_checkpoint=checkpoint, skill_directory=skill_directory,
+                                      compaction=compaction)
             try:
                 await self._complete_turn(run_id, messages, enabled, llm=llm)
+            except ContextOverflowError:
+                overflow_retries += 1
+                if overflow_retries > 2:
+                    raise
+                await compact_context(run, events, previous, llm, self.store,
+                                      reason="context_overflow", truncate=overflow_retries >= 2)
             except UnsupportedImageInput:
                 if image_input_unavailable(events):
                     raise
@@ -425,6 +441,11 @@ class Agent:
                 result = run_memory_command(args["command"], self.memory_store, self.memory_config, run)
                 self._result(run_id, call, result, tool=tool)
                 continue
+            if event.get("compact_command"):
+                self.store.event(run_id, "tool_call", event)
+                result = run_compact_command(args["command"], run, self.store)
+                self._result(run_id, call, result, tool=tool)
+                continue
             if approvals.get(call_id) is False:
                 self._result(run_id, call, {"error": "The operator declined this action."}, tool=tool)
                 continue
@@ -502,6 +523,9 @@ class Agent:
             return event
         if is_memory_command(args["command"]):
             event["memory_command"] = True
+            return event
+        if is_compact_command(args["command"]):
+            event["compact_command"] = True
             return event
         command = parse_computer_command(args["command"])
         if command is None:

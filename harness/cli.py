@@ -47,6 +47,7 @@ def main():
     remember.add_argument("--expected-version", type=int)
     for verb in ("status", "trace", "resume", "cancel"):
         commands.add_parser(verb).add_argument("run_id")
+    commands.add_parser("compact", help="Summarize earlier context before the run's next model step").add_argument("run_id")
     approval = commands.add_parser("approve")
     approval.add_argument("run_id")
     approval.add_argument("call_id")

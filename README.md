@@ -47,7 +47,7 @@ flowchart TD
     class Worker worker
 ```
 
-The agent uses `harness browser` for websites and `harness computer` for the local desktop. Browser actions and Bash share the run's workspace. The web UI can display the private Chromium page while the agent works. Use `harness view` to inspect artifacts and `harness register` to deliver files.
+The agent uses `harness browser` for websites and `harness computer` for the local desktop. Browser actions and Bash share the run's workspace. The web UI can display the private Chromium page while the agent works. Use `harness view` to inspect artifacts and `harness register` to deliver files. When the context outgrows the model window, earlier history is compacted automatically and the task continues; `harness compact` triggers it manually.
 
 ## Documentation
 
@@ -56,7 +56,7 @@ The detailed guides are in Simplified Chinese.
 | Guide | Covers |
 | --- | --- |
 | [Installation and deployment](doc/getting-started.md) | Desktop and headless setup, Docker, and model configuration |
-| [User guide](doc/usage.md) | Web UI, CLI, approvals, and artifacts |
+| [User guide](doc/usage.md) | Web UI, CLI, approvals, context compaction, and artifacts |
 | [Workers](doc/workers.md) | Desktop connections, browser workspaces, and the Computer CLI |
 | [Feishu IM integration](doc/feishu.md) | QR code and manual setup, direct-message commands, and attachments |
 | [Architecture](doc/architecture.md) | Single-tool design, model requests, and sessions |
