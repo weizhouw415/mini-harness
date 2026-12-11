@@ -37,6 +37,21 @@ def main():
     memory_commands.add_parser("profile")
     search = memory_commands.add_parser("search")
     search.add_argument("query", nargs="?", default="")
+    history = memory_commands.add_parser("history", help="Search retained run history")
+    history_commands = history.add_subparsers(dest="history_command", required=True)
+    history_commands.add_parser("recent")
+    history_commands.add_parser("search").add_argument("query")
+    history_get = history_commands.add_parser("get")
+    history_get.add_argument("run_id")
+    history_get.add_argument("query", nargs="?", default="")
+    history_event = history_commands.add_parser("event")
+    history_event.add_argument("run_id")
+    history_event.add_argument("seq", type=int)
+    history_event.add_argument("offset", nargs="?", type=int, default=0)
+    history_field = history_commands.add_parser("field")
+    history_field.add_argument("run_id")
+    history_field.add_argument("field", choices=("task", "output"))
+    history_field.add_argument("offset", nargs="?", type=int, default=0)
     for action in ("get", "source", "forget"):
         memory_commands.add_parser(action).add_argument("id")
     remember = memory_commands.add_parser("remember")
@@ -112,6 +127,22 @@ def main():
                     result = send("GET", "/v1/memory/profile", params=params)
                 elif action == "search":
                     result = send("GET", "/v1/memory", params={**params, "q": args.query})
+                elif action == "history":
+                    if args.history_command == "recent":
+                        result = send("GET", "/v1/memory/history/recent", params=params)
+                    elif args.history_command == "search":
+                        result = send("GET", "/v1/memory/history/search", params={**params, "q": args.query})
+                    else:
+                        path = "/v1/memory/history/" + quote(args.run_id, safe="")
+                        if args.history_command == "get":
+                            params["q"] = args.query
+                        elif args.history_command == "event":
+                            path += "/events/" + str(args.seq)
+                            params["offset"] = args.offset
+                        else:
+                            path += "/fields/" + args.field
+                            params["offset"] = args.offset
+                        result = send("GET", path, params=params)
                 elif action == "remember":
                     result = send("POST", "/v1/memory", json={
                         **params, "key": args.key, "content": args.value, "kind": args.kind,

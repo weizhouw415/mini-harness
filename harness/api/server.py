@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from urllib.parse import unquote
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -379,6 +379,57 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     async def memory_profile(session_id: str):
         items = memory_store.search(session_id, limit=100, include_global=memory_config.values["personal"])
         return [item for item in items if item["kind"] == "preference"][:10]
+
+    def require_history_enabled():
+        if not memory_config.values["enabled"]:
+            raise HTTPException(403, "Memory is disabled in settings.")
+
+    @app.get("/v1/memory/history/recent", dependencies=control)
+    async def recent_history(session_id: str, limit: int = Query(default=10, ge=1, le=20)):
+        require_history_enabled()
+        return await asyncio.to_thread(memory_store.history.recent, session_id, limit=limit,
+                                       include_global=memory_config.values["personal"])
+
+    @app.get("/v1/memory/history/search", dependencies=control)
+    async def search_history(session_id: str, q: str = Query(min_length=1, max_length=500),
+                             limit: int = Query(default=5, ge=1, le=20)):
+        require_history_enabled()
+        try:
+            return await asyncio.to_thread(memory_store.history.search, session_id, q, limit=limit,
+                                           include_global=memory_config.values["personal"])
+        except NotFound:
+            raise
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get("/v1/memory/history/{run_id}", dependencies=control)
+    async def get_history(run_id: str, session_id: str, q: str = Query(default="", max_length=500)):
+        require_history_enabled()
+        try:
+            return await asyncio.to_thread(memory_store.history.get, session_id, run_id, query=q,
+                                           include_global=memory_config.values["personal"])
+        except NotFound:
+            raise
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get("/v1/memory/history/{run_id}/events/{seq}", dependencies=control)
+    async def get_history_event(run_id: str, seq: int, session_id: str, offset: int = Query(default=0, ge=0)):
+        require_history_enabled()
+        try:
+            return await asyncio.to_thread(memory_store.history.event, session_id, run_id, seq, offset=offset,
+                                           include_global=memory_config.values["personal"])
+        except NotFound:
+            raise
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get("/v1/memory/history/{run_id}/fields/{field}", dependencies=control)
+    async def get_history_field(run_id: str, field: Literal["task", "output"], session_id: str,
+                                offset: int = Query(default=0, ge=0)):
+        require_history_enabled()
+        return await asyncio.to_thread(memory_store.history.field, session_id, run_id, field, offset=offset,
+                                       include_global=memory_config.values["personal"])
 
     @app.get("/v1/memory/{memory_id}", dependencies=control)
     async def get_memory(memory_id: str, session_id: str):
