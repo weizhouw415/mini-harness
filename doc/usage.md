@@ -47,9 +47,9 @@ CLI 默认与网页一样按操作自动选择环境。需要固定到指定节�
 
 通过输入框旁的附件按钮选择文件。每轮可上传 8 个文件，单个文件最多 20 MiB，合计最多 40 MiB。原件保存在服务端，浏览器和 Bash 工作区就绪后会收到 `uploads/` 目录中的副本。模型会收到原件路径，并在前几步收到支持格式的图像预览或文本摘要。
 
-Agent 可以通过 Bash 执行 `harness view`，主动查看工作区内的文件。例如用 Playwright 生成 `preview.png`，再执行 `harness view preview.png`，模型就可以检查实际渲染效果。`harness view --help` 列出页面、工作表、视频帧和图像裁剪等选项。用 `harness register <文件路径>` 将原件交付给用户。两条命令在 Bash 调用结束时读取文件，并沿用现有的 Bash 审批模式。
+Agent 可以通过 Bash 执行 `harness view`，主动查看工作区内的文件。例如执行 `harness view page.html` 直接检查网页的实际渲染效果，或用 Playwright 生成 `preview.png` 再执行 `harness view preview.png`。`harness view --help` 列出页面、工作表、视频帧和图像裁剪等选项。用 `harness register <文件路径>` 将原件交付给用户。两条命令在 Bash 调用结束时读取文件，并沿用现有的 Bash 审批模式。
 
-右侧工作区的「产物」按对话轮次列出交付文件和运行预览。点击产物、附件或轨迹截图可在同一工作区预览图片或文本并下载原件。产物默认显示同一路径的最新版本，可在详情里切换历史版本。已登记文件随服务数据目录保留。PDF 预览需要 Poppler，SVG 渲染需要 `rsvg-convert`，Word 和 PowerPoint 的页面渲染需要在 Worker 上安装 LibreOffice，媒体预览需要 FFmpeg。模型视觉预览需要支持图像输入的 OpenAI 兼容模型。
+右侧工作区的「产物」按对话轮次列出交付文件和运行预览。点击产物、附件或轨迹截图可在同一工作区预览图片或文本并下载原件。产物默认显示同一路径的最新版本，可在详情里切换历史版本。已登记文件随服务数据目录保留。PDF 预览需要 Poppler，SVG 渲染需要 `rsvg-convert`，Word 和 PowerPoint 的页面渲染需要在 Worker 上安装 LibreOffice，媒体预览需要 FFmpeg。HTML 预览用内置的 Playwright Chromium 离线渲染（不加载网络或本地外部资源），未安装浏览器时回退为源码文本。模型视觉预览需要支持图像输入的 OpenAI 兼容模型。
 
 如果模型服务明确返回不支持图片输入，当前任务会自动停止向模型发送图片，并向模型说明视觉预览不可用；原文件和文字结果仍然保留，任务继续执行。需要视觉检查时，应改用支持图片输入的模型。
 

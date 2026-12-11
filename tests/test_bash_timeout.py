@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from harness.config import Settings
 from harness.core.agent import Agent
-from harness.core.context import build_tools
+from harness.core.context import DEFAULT_BASH_TIMEOUT, build_tools
 from harness.execution.protocol import MAX_BASH_TIMEOUT
 from harness.execution.router import WorkerManager
 from tests.test_model_retry import Store
@@ -23,7 +23,7 @@ class BashTimeoutTest(unittest.IsolatedAsyncioTestCase):
         for configured, effective in ((3600, 3600), (300, 300), (7200, 3600)):
             with self.subTest(configured=configured):
                 schema = build_tools(max_tool_seconds=configured)[0]["function"]["parameters"]["properties"]["timeout"]
-                self.assertEqual(schema["default"], effective)
+                self.assertEqual(schema["default"], min(DEFAULT_BASH_TIMEOUT, effective))
                 self.assertEqual(schema["maximum"], effective)
 
     async def test_actual_model_request_uses_configured_limit(self):
