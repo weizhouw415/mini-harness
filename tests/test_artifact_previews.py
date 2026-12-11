@@ -101,3 +101,33 @@ class ArtifactPreviewTest(unittest.TestCase):
         self.assertIn("Summary · A1:A2", text)
         self.assertIn('"A1": "Revenue"', text)
         self.assertIn('"A2": "25"', text)
+
+    def test_html_preview_without_images_returns_source(self):
+        source = self.directory / "page.html"
+        source.write_text("<h1>Source only</h1>", encoding="utf-8")
+
+        blocks = preview(source, max_images=0)
+
+        self.assertEqual(_images(blocks), [])
+        self.assertIn("HTML source", blocks[0]["text"])
+        self.assertIn("<h1>Source only</h1>", blocks[0]["text"])
+
+    def test_html_preview_renders_offline_to_a_bounded_image(self):
+        source = self.directory / "page.html"
+        source.write_text(
+            '<!doctype html><meta charset="utf-8"><style>h1{color:#c0392b}</style>'
+            '<h1>Rendered</h1><img src="https://example.com/blocked.png">', encoding="utf-8",
+        )
+
+        blocks = preview(source)
+
+        images = _images(blocks)
+        if not images:
+            self.skipTest("Playwright Chromium is unavailable; preview fell back to source")
+        self.assertEqual(len(images), 1)
+        self.assertTrue(any("· HTML" in block.get("text", "") for block in blocks))
+        self.assertFalse(any("HTML source" in block.get("text", "") for block in blocks))
+        data = base64.b64decode(images[0]["data_base64"], validate=True)
+        self.assertLessEqual(len(data), MAX_IMAGE_BYTES)
+        with Image.open(io.BytesIO(data)) as rendered:
+            self.assertEqual(rendered.size, (1280, 720))

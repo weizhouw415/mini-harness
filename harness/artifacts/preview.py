@@ -54,6 +54,14 @@ os.execv(sys.argv[2], sys.argv[2:])
 _RASTER = {".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg",
            ".png", ".tif", ".tiff", ".webp"}
 _TEXT = {".jsonl", ".log", ".md", ".ndjson", ".rst", ".sql", ".toml", ".txt", ".yaml", ".yml"}
+_HTML = {".htm", ".html", ".xhtml"}
+_HTML_VIEWPORT = {"width": 1280, "height": 720}
+_HTML_MAX_HEIGHT = 4096
+_HTML_ARGS = [
+    "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars", "--mute-audio",
+    "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+    "--disable-background-networking", "--js-flags=--max-old-space-size=256",
+]
 _VIDEO = {".avi": "avi", ".m4v": "mov", ".mkv": "matroska", ".mov": "mov", ".mp4": "mov",
           ".mpeg": "mpeg", ".mpg": "mpeg", ".webm": "matroska"}
 _AUDIO = {".aac": "aac", ".aiff": "aiff", ".flac": "flac", ".m4a": "mov", ".mp3": "mp3",
@@ -288,6 +296,48 @@ def _svg(path: Path, name: Path, edge: int, limit: int) -> list[dict[str, str]]:
     return [_text(f"{name.name} · SVG source\n{_read_text(path)}")]
 
 
+def _html_source(path: Path, name: Path) -> list[dict[str, str]]:
+    return [_text(f"{name.name} · HTML source\n{_read_text(path)}")]
+
+
+def _html(path: Path, name: Path, edge: int, limit: int) -> list[dict[str, str]]:
+    if not limit:
+        return _html_source(path, name)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return _html_source(path, name)
+    data = path.read_bytes()
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    markup = data.decode(encoding, errors="replace")
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith(("HARNESS_", "MINI_"))}
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True, timeout=15_000, args=_HTML_ARGS, env=environment,
+                executable_path=os.getenv("MINI_CLOUD_BROWSER_EXECUTABLE") or None,
+            )
+            try:
+                context = browser.new_context(viewport=_HTML_VIEWPORT, device_scale_factor=1)
+                # An about:blank base plus a blanket route abort keeps the render offline:
+                # the markup can neither fetch network resources nor read local files.
+                context.route("**/*", lambda route: route.abort())
+                page = context.new_page()
+                page.set_content(markup, wait_until="load", timeout=10_000)
+                height = page.evaluate(f"Math.min(document.documentElement.scrollHeight, {_HTML_MAX_HEIGHT})")
+                page.set_viewport_size({"width": _HTML_VIEWPORT["width"],
+                                        "height": max(_HTML_VIEWPORT["height"], int(height))})
+                shot = page.screenshot(type="png", timeout=10_000)
+            finally:
+                browser.close()
+        with Image.open(io.BytesIO(shot)) as rendered:
+            return [_text(f"{name.name} · HTML"), _image(rendered, name.stem, edge)]
+    except Exception:
+        # Any renderer failure (missing browser, timeout, bad markup) degrades to source text.
+        return _html_source(path, name)
+
+
 def _pdf(path: Path, name: Path, edge: int, pages: str | None, limit: int, automatic: bool,
          overview: bool) -> list[dict[str, str]]:
     defaults = list(range(1, 6)) if overview else [1, 2] if automatic else [1]
@@ -443,6 +493,8 @@ def preview(path: Path, *, filename: str | None = None, detail: str = "auto",
             return _raster(path, name, edge, crop, max_images, frames, automatic)
         if suffix == ".svg":
             return _svg(path, name, edge, max_images)
+        if suffix in _HTML:
+            return _html(path, name, edge, max_images)
         if suffix == ".pdf":
             return _pdf(path, name, edge, pages, max_images, automatic, overview)
         if suffix in {".docx", ".pptx", ".xlsx"}:
