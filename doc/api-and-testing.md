@@ -14,6 +14,8 @@ FastAPI 接口文档在 `/docs`。除健康检查和 Worker 握手外，请求�
 
 API 调用方可在创建 Run 时传入 `"approval_mode": "auto"`，省略时沿用旧审批行为。未结束的网页 Run 可以用 `PATCH /v1/runs/{id}/approval-mode` 更改审批模式。`POST /v1/runs/{id}/compact` 为未结束的 Run 调度上下文压缩，返回 `202`，在下一个模型步骤前生效；已结束的 Run 返回 `409`。`POST /v1/chat/completions` 提供非流式文本请求，长任务可通过返回的 Run ID 从核心接口继续查看。服务进程使用单个 Uvicorn 实例。
 
+启用记忆后，`GET /v1/memory/history/recent?session_id=SESSION_ID` 列出近期 Run，`GET /v1/memory/history/search?session_id=SESSION_ID&q=关键词` 检索历史；`GET /v1/memory/history/RUN_ID?session_id=SESSION_ID&q=关键词` 查看 Run 及聚焦片段。`GET /v1/memory/history/RUN_ID/events/SEQ?session_id=SESSION_ID&offset=0` 分页查看事件，`GET /v1/memory/history/RUN_ID/fields/task` 和 `/fields/output` 以同样方式读取任务和最终回复。历史范围遵循[记忆设置](skills-and-memory.md#查找历史会话)。
+
 ### 文件上传与下载
 
 API 客户端可向 `POST /v1/uploads` 发送 `application/octet-stream` 原始文件，在 `X-File-Name` 中提供 URL 编码后的文件名，并将返回的 ID 作为 `upload_ids` 传给 `POST /v1/runs`。运行的文件列表和下载地址分别为 `GET /v1/runs/{id}/files` 和 `GET /v1/runs/{id}/files/{file_id}`。

@@ -25,6 +25,7 @@ from harness.execution.router import (
     WorkerCallError, WorkerConnection, WorkerDisconnected, WorkerManager, WorkerUnavailable, desktop_workspace_id,
 )
 from harness.memory.commands import is_memory_command, run_memory_command
+from harness.memory.history import references_history
 from harness.memory.working import working_checkpoint
 from harness.storage.sqlite import RunStore
 from workers.common.actions import GUI_ACTIONS, SCROLL_DIRECTIONS, point_fields, scroll_deltas, text_field
@@ -176,7 +177,16 @@ class Agent:
         directory = self.store.directory / "artifacts" / run_id
         previous = self.store.previous(run["session_id"], run_id)
         previous_size = len(json.dumps(previous, ensure_ascii=False))
+        history_input = run["task"]
+        if self.memory_store:
+            with self.store.connect() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_inputs'").fetchone():
+                    row = db.execute("SELECT user_input FROM memory_inputs WHERE run_id=?", (run_id,)).fetchone()
+                    if row:
+                        history_input = row["user_input"]
+        history_requested = references_history(history_input)
         memory_ids = None
+        history_ids = None
         overflow_retries = 0
         await self._prepare_uploads(run, capabilities, stage=routed_workers is None)
         while True:
@@ -202,7 +212,7 @@ class Agent:
             if compaction_requested(events) or (compaction is None and previous_size > self.settings.context_chars):
                 reason = "requested" if compaction_requested(events) else "budget"
                 compaction = await compact_context(run, events, previous, llm, self.store, reason=reason)
-            memories = []
+            memories, history_matches = [], []
             if self.memory_store and self.memory_config and self.memory_config.values["enabled"]:
                 personal = self.memory_config.values["personal"]
                 if memory_ids is None:
@@ -227,6 +237,27 @@ class Agent:
                         break
                     memories.append({"id": item["id"], "memory_key": item["memory_key"],
                                      "content": item["content"][:remaining]})
+                if history_requested:
+                    query = (history_input if len(history_input) <= 500
+                             else history_input[:249] + " " + history_input[-250:])
+                    if history_ids is None:
+                        snapshot = next((event["data"] for event in events if event["type"] == "history_snapshot"), None)
+                        if snapshot is None:
+                            matches = await asyncio.to_thread(
+                                self.memory_store.history.search, run["session_id"], query,
+                                limit=3, include_global=personal, current_run_id=run_id)
+                            snapshot = {"ids": [item["run_id"] for item in matches]}
+                            self.store.event(run_id, "history_snapshot", snapshot)
+                        history_ids = snapshot["ids"]
+                    for identifier in history_ids:
+                        try:
+                            item = await asyncio.to_thread(
+                                self.memory_store.history.get, run["session_id"], identifier, query=query,
+                                include_global=personal, current_run_id=run_id)
+                        except ValueError:
+                            continue
+                        history_matches.append({**item, "task": item["task"][:500], "output": item["output"][:500],
+                                                "excerpts": item["excerpts"][:2]})
             workspace_worker = routed_workers.get("browser") if routed_workers is not None else None
             worker_id = workspace_worker.worker_id if workspace_worker else None
             if routed_workers is None:
@@ -240,8 +271,10 @@ class Agent:
             messages = build_messages(run, capabilities, skill_profiles, previous, events, directory,
                                       self.settings.context_chars,
                                       file_path=lambda identifier: self.store.run_file(run_id, identifier)[1],
-                                      cli_capabilities=enabled, memories=memories,
+                                      cli_capabilities=enabled, memories=memories, history_matches=history_matches,
                                       memory_enabled=bool(self.memory_config and self.memory_config.values["enabled"]),
+                                      memory_personal=bool(self.memory_config and self.memory_config.values["personal"]),
+                                      history_requested=history_requested,
                                       working_checkpoint=checkpoint, skill_directory=skill_directory,
                                       compaction=compaction)
             try:
@@ -438,7 +471,8 @@ class Agent:
             tool, args = event["tool"], event["arguments"]
             if event.get("memory_command"):
                 self.store.event(run_id, "tool_call", event)
-                result = run_memory_command(args["command"], self.memory_store, self.memory_config, run)
+                result = await asyncio.to_thread(run_memory_command, args["command"], self.memory_store,
+                                                 self.memory_config, run)
                 self._result(run_id, call, result, tool=tool)
                 continue
             if event.get("compact_command"):
