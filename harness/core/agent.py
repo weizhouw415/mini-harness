@@ -14,6 +14,7 @@ from harness.core.compaction import (
     compact_context, compaction_requested, is_compact_command, latest_compaction, run_compact_command,
 )
 from harness.core.context import DEFAULT_BASH_TIMEOUT, build_messages, build_tools, image_input_unavailable
+from harness.core.environment import execution_context
 from harness.core.llm import (
     LLM, ContextOverflowError, ModelError, ModelRetries, OpenAICompatible, TransientModelError, UnsupportedImageInput,
     llm_for_provider,
@@ -268,6 +269,11 @@ class Agent:
                 skill_profiles = worker.skill_profiles
                 skill_directory = worker.skill_directory
                 capabilities = worker.capabilities
+            environment = None
+            list_workers = getattr(self.workers, "list_workers", None)
+            if routed_workers is not None and callable(list_workers):
+                environment = execution_context(list_workers(), run, routed_workers,
+                                                computer_use=enabled.get("computer_use", False))
             messages = build_messages(run, capabilities, skill_profiles, previous, events, directory,
                                       self.settings.context_chars,
                                       file_path=lambda identifier: self.store.run_file(run_id, identifier)[1],
@@ -276,7 +282,7 @@ class Agent:
                                       memory_personal=bool(self.memory_config and self.memory_config.values["personal"]),
                                       history_requested=history_requested,
                                       working_checkpoint=checkpoint, skill_directory=skill_directory,
-                                      compaction=compaction)
+                                      compaction=compaction, execution_context=environment)
             try:
                 await self._complete_turn(run_id, messages, enabled, llm=llm)
             except ContextOverflowError:
