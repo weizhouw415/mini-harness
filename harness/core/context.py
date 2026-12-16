@@ -149,7 +149,7 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
                    memory_enabled: bool = False, memory_personal: bool = False,
                    history_requested: bool | None = None,
                    working_checkpoint: dict | None = None, skill_directory: str = "",
-                   compaction: dict | None = None) -> list[dict]:
+                   compaction: dict | None = None, execution_context: dict | None = None) -> list[dict]:
     enabled = cli_capabilities if cli_capabilities is not None else {"view": True, "register": True, "computer_use": True}
     image_unavailable = image_input_unavailable(events)
     truncate = bool(compaction and compaction.get("truncate"))
@@ -192,16 +192,15 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
             if run.get("channel") == "feishu":
                 system.append("This is a Feishu chat. Registered deliverables are queued as chat attachments. "
                               "Describe what you registered without claiming delivery or directing the user to a side panel.")
-    visible_capabilities = dict(capabilities)
-    visible_capabilities.pop("cli_capability_toggles", None)
-    if not enabled.get("computer_use"):
-        for key in ("computer", "computer_cli", "computer_targets", "actions", "desktop", "download", "upload"):
-            visible_capabilities.pop(key, None)
-    visible_capabilities.pop("skill_workspace", None)
-    visible_capabilities.pop("browser_view", None)
-    visible_capabilities.pop("browser_stream", None)
-    if visible_capabilities or not run.get("route_by_tool"):
-        system.append("Worker capabilities: " + json.dumps(visible_capabilities, ensure_ascii=False))
+    channel = {"feishu": "Feishu", "web": "Web or CLI"}.get(run.get("channel"), "unknown")
+    system.append("Interaction channel: " + channel + ". The channel does not determine where tools run.")
+    if execution_context is not None:
+        system.append("Execution environment: " + json.dumps(execution_context, ensure_ascii=False))
+    elif capabilities:
+        system.append("Execution environment: " + json.dumps({
+            "operating_system": capabilities.get("operating_system", "unknown"),
+            "bash_available": capabilities.get("bash") is True,
+        }, ensure_ascii=False))
     profiles = [profile for profile in skill_profiles if permitted(profile)]
     terms = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", run.get("task", "").lower()))
     profiles.sort(key=lambda profile: -sum(
@@ -302,6 +301,8 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
         history = []
         for event in prior["events"]:
             data = event["data"]
+            if event["type"] in {"worker_bound", "desktop_bound"}:
+                continue
             if data.get("call_id") in memory_calls or (event["type"] == "assistant" and any(
                 call.get("call_id") in memory_calls for call in data.get("calls", [])
             )):

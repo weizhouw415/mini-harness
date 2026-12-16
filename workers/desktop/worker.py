@@ -62,6 +62,7 @@ class WorkerBackend:
         actions = list(ACTIONS) if self.desktop_enabled else []
         return {
             "environment": self.environment, "desktop": True, "bash": self.bash_enabled,
+            "operating_system": {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "unknown"),
             "safe_bash_path": True,
             "artifact_workspace": self.desktop_enabled, "cli_capability_toggles": True,
             "computer": self.desktop_enabled, "computer_cli": self.desktop_enabled,

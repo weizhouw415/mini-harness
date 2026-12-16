@@ -37,6 +37,7 @@ class WorkerBackend:
 
     def capabilities(self) -> dict:
         return {
+            "operating_system": {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}.get(sys.platform, "unknown"),
             "environment": "cloud-browser", "desktop": False, "bash": True,
             "safe_bash_path": True, "artifact_workspace": True,
             "cli_capability_toggles": True, "browser_view": True, "browser_stream": True,
