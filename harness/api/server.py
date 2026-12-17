@@ -144,7 +144,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
                 and desktop_workspace_id(run["workspace_id"]) == workspace_id)
 
     workers = (worker_manager if worker_manager is not None
-               else WorkerManager(settings.worker_secret, retain_run=retain_run))
+               else WorkerManager(settings.worker_secret, retain_run=retain_run,
+                                  workspace_worker=store.workspace_worker, bind_workspace_worker=store.bind_workspace_worker))
     migrate_skill_catalog(settings.data_dir / "skills", settings.skills_dir)
     llm = llm if llm is not None else OpenAICompatible(model_config)
     agent = Agent(settings, store, workers, llm, capability_config=capability_config,

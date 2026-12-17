@@ -20,7 +20,7 @@ macOS 截图需要在「系统设置 → 隐私与安全性 → 屏幕与系统�
 
 桌面操作使用实际鼠标和键盘，每台桌面同时供一个对话使用。
 
-Windows 上浏览器 Worker 的 Bash 与桌面 Worker 共用 `MINI_DESKTOP_BASH_KIND`（`git-bash` 或 `wsl`）和 `MINI_DESKTOP_BASH_PATH` 配置，默认使用 Git Bash。Git Bash 会把 Windows 风格的 `HOME` 和 `TMPDIR` 转换为 POSIX 路径。WSL 模式下，Worker 在命令内将两者都设为运行工作区，保持每轮隔离。
+Windows 上浏览器 Worker 的 Bash 与桌面 Worker 共用 `MINI_DESKTOP_BASH_KIND`（`git-bash` 或 `wsl`）和 `MINI_DESKTOP_BASH_PATH` 配置，默认使用 Git Bash。Git Bash 会把 Windows 风格的 `HOME` 和 `TMPDIR` 转换为 POSIX 路径。WSL 模式下，Worker 在命令内将两者都设为会话工作区。
 
 ### 暂停与恢复
 
@@ -32,7 +32,7 @@ Windows 上浏览器 Worker 的 Bash 与桌面 Worker 共用 `MINI_DESKTOP_BASH_
 
 ## 浏览器 Worker
 
-Docker 中的 Worker 串行处理 Run，每次创建新的工作目录与 Chromium 浏览器上下文。下载路径和上传文件都相对于该目录。任务文件随 Run 关闭而清理，截图和工具轨迹保存在服务端。容器是云端的隔离边界。共享一个 Worker 容器的任务应属于同一信任域。部署时，将 Worker 与内网服务和宿主机敏感资源隔开。对不可信任务使用独立的 Worker 容器，并保留 Bash 审批。
+Docker 中的 Worker 串行处理 Run，同一会话复用工作目录，每次 Run 使用新的 Chromium 浏览器上下文。下载路径和上传文件都相对于会话目录。各 Worker 的工作区使用独立持久卷，运行结束或 Worker 重启后保留；需由管理员按需清理，不要在会话仍需使用时删除。截图和工具轨迹保存在服务端。容器是云端的隔离边界。共享一个 Worker 容器的任务应属于同一信任域。部署时，将 Worker 与内网服务和宿主机敏感资源隔开。对不可信任务使用独立的 Worker 容器，并保留 Bash 审批。
 
 也可以单独运行 `mini-harness serve` 和 `python -m workers.cloud` 来开发与测试。先按[无桌面安装步骤](getting-started.md#linux-无桌面模式)安装 `[cloud]` 依赖和 Chromium。为每个浏览器 Worker 设置不同的 `MINI_WORKER_ID`，即可增加并行容量。开发用 Worker 进程会以当前账号运行，其 Bash 拥有该账号的权限。
 
@@ -60,6 +60,6 @@ harness computer key Ctrl+S
 harness computer scroll down 500
 ```
 
-`--observe` 会在动作后返回截图。`screenshot --output` 同时保存一份到对应工作区。浏览器支持元素选择器和上传下载，文件可在同一轮用 Bash 处理，或通过 `harness view` 预览。本机桌面独立操作当前应用，拥有自己的临时目录。固定到一个 Worker 的 API 调用继续在该工作区内执行。
+`--observe` 会在动作后返回截图。`screenshot --output` 同时保存一份到对应工作区。浏览器支持元素选择器和上传下载，文件可在同一会话中用 Bash 处理，或通过 `harness view` 预览。本机桌面独立操作当前应用，拥有自己的会话目录。固定到一个 Worker 的 API 调用继续在该工作区内执行。
 
 自动审批会放行 Worker 支持的界面操作。桌面 Bash 与 GUI 由 Worker 分别授权，启用桌面 Bash 后，Shell 命令以当前操作系统账号执行。

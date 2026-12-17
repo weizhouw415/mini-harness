@@ -2,7 +2,6 @@ import asyncio
 import os
 import shlex
 import sys
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,7 +11,7 @@ from workers.common.artifacts import add_artifact_content, artifact_requests, st
 from workers.common.browser import BROWSER_ACTIONS, BrowserController, BrowserSession
 from workers.common.computer_cli import run_computer_cli
 from workers.common.config import env_flag
-from workers.common.filesystem import remove_tree
+from workers.common.filesystem import session_workspace
 from workers.common.shell import host_bash_path, run_shell, windows_bash_arguments, windows_environment
 
 
@@ -37,21 +36,21 @@ class WorkerBackend:
 
     def capabilities(self) -> dict:
         return {
-            "operating_system": {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}.get(sys.platform, "unknown"),
             "environment": "cloud-browser", "desktop": False, "bash": True,
+            "operating_system": {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}.get(sys.platform, "unknown"),
             "safe_bash_path": True, "artifact_workspace": True,
+            "session_workspace": True,
             "cli_capability_toggles": True, "browser_view": True, "browser_stream": True,
             "computer": True, "computer_cli": True, "download": True, "upload": True, "actions": list(BROWSER_ACTIONS),
             "computer_targets": {"browser": list(BROWSER_ACTIONS)},
         }
 
-    async def open_run(self, run_id: str, workspace_id: str) -> None:
+    async def open_run(self, run_id: str, workspace_id: str, *, must_exist: bool = False) -> None:
         if run_id in self._runs and not self._runs[run_id].closed:
             return
         if self._runs:
             raise RuntimeError("This cloud worker already has an active run")
-        self.workspace_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path = Path(tempfile.mkdtemp(prefix="run-", dir=self.workspace_root))
+        path = session_workspace(self.workspace_root, workspace_id, must_exist=must_exist)
         self._runs[run_id] = Run(path)
 
     def _get_run(self, run_id: str) -> Run:
@@ -155,7 +154,6 @@ class WorkerBackend:
         run.closed = True
         async with run.lock:
             await self._browser.close_session(run.browser_session)
-            await asyncio.to_thread(remove_tree, run.path)
             self._runs.pop(run_id, None)
 
     async def close(self) -> None:

@@ -86,6 +86,9 @@ class RunStore:
                 );
                 CREATE INDEX IF NOT EXISTS run_events ON events(run_id, seq);
                 CREATE INDEX IF NOT EXISTS session_runs ON runs(session_id, created_at);
+                CREATE TABLE IF NOT EXISTS workspace_workers (
+                    workspace_id TEXT PRIMARY KEY, worker_id TEXT NOT NULL
+                );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_session_run ON runs(session_id)
                     WHERE status IN ('queued', 'running', 'paused', 'awaiting_approval');
                 CREATE TABLE IF NOT EXISTS run_files (
@@ -183,7 +186,7 @@ class RunStore:
                approval_mode: ApprovalMode = "legacy", *, upload_ids: list[str] | None = None,
                worker_target: str | None = None, route_by_tool: bool = False, memory_input: str | None = None,
                run_id: str | None = None, channel: SessionChannel = "web") -> dict:
-        run_id, workspace_id = run_id or uuid4().hex, uuid4().hex
+        run_id = run_id or uuid4().hex
         upload_ids = upload_ids or []
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -215,6 +218,7 @@ class RunStore:
                     raise Conflict("Send new messages through the session's original channel.")
                 provider_id = session["provider_id"]
                 model_id = session["model_id"]
+            workspace_id = session_id
             created = now()
             try:
                 db.execute(
@@ -231,6 +235,19 @@ class RunStore:
             if memory_input is not None:
                 db.execute("INSERT INTO memory_inputs(run_id, user_input) VALUES (?, ?)", (run_id, memory_input))
         return self.get(run_id)
+
+    def workspace_worker(self, workspace_id: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute("SELECT worker_id FROM workspace_workers WHERE workspace_id = ?", (workspace_id,)).fetchone()
+            return row["worker_id"] if row else None
+
+    def bind_workspace_worker(self, workspace_id: str, worker_id: str) -> None:
+        with self.connect() as db:
+            db.execute("INSERT OR IGNORE INTO workspace_workers (workspace_id, worker_id) VALUES (?, ?)",
+                       (workspace_id, worker_id))
+            row = db.execute("SELECT worker_id FROM workspace_workers WHERE workspace_id = ?", (workspace_id,)).fetchone()
+            if row["worker_id"] != worker_id:
+                raise Conflict("Workspace belongs to another worker.")
 
     def get(self, run_id: str, *, include_files: bool = False) -> dict:
         with self.connect() as db:

@@ -7,6 +7,22 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from harness.execution.protocol import is_identifier
+
+
+def session_workspace(root: Path, workspace_id: str, *, must_exist: bool = False) -> Path:
+    if not is_identifier(workspace_id):
+        raise ValueError("Invalid workspace ID")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = root / workspace_id
+    if must_exist and not path.exists():
+        raise ValueError("The session workspace is unavailable on this worker.")
+    path.mkdir(mode=0o700, exist_ok=True)
+    metadata = path.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        raise ValueError("Session workspace must be a real directory.")
+    return path
+
 if os.name == "nt":
     import ctypes
     from ctypes import wintypes

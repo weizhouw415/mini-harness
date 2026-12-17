@@ -355,12 +355,17 @@ class OpenAICompatible:
             await retries.backoff()
 
     async def stream_complete(self, messages: list[dict], tools: list[dict], *,
-                              on_delta: DeltaHandler | None = None, retries: ModelRetries | None = None) -> dict:
+                              on_delta: DeltaHandler | None = None, retries: ModelRetries | None = None,
+                              include_model_info: bool = False) -> dict:
         pinned = self.config.provider(self.provider_id) if self.provider_id is not None else None
         config = pinned if pinned is not None else self.config.values
         if not config["model"]:
             raise ModelError("Set HARNESS_MODEL to configure the model.")
         model = self.model_id if pinned is not None and self.model_id in pinned.get("models", []) else config["model"]
+        if include_model_info and messages and messages[0].get("role") == "system":
+            identity = json.dumps({"provider": config.get("name") or "Unknown", "model": model}, ensure_ascii=False)
+            messages = [{**messages[0], "content": "Current configured model: " + identity + "\n\n" + messages[0]["content"]},
+                        *messages[1:]]
         payload = {"model": model, "messages": messages, "stream": True,
                    "stream_options": {"include_usage": True}}
         retries = ModelRetries() if retries is None else retries
