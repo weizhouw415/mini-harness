@@ -118,7 +118,10 @@ class _Runtime:
                     raise ValueError("The original workspace is unavailable. Start a new run.")
                 if self.active_run is not None:
                     raise ValueError("Worker already has an active run")
-                await self.backend.open_run(run_id, workspace_id)
+                if params.get("workspace_must_exist") is True:
+                    await self.backend.open_run(run_id, workspace_id, must_exist=True)
+                else:
+                    await self.backend.open_run(run_id, workspace_id)
                 self.active_run = requested_run
                 self.call_ids.clear()
                 return await self._run_metadata()

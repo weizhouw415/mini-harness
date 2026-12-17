@@ -147,6 +147,8 @@ class WorkerManager:
         *,
         heartbeat_timeout: float = 30,
         retain_run: Callable[[str, str, str], bool] | None = None,
+        workspace_worker: Callable[[str], str | None] | None = None,
+        bind_workspace_worker: Callable[[str, str], None] | None = None,
     ):
         if heartbeat_timeout < 1:
             raise ValueError("Worker heartbeat timeout must be at least one second")
@@ -161,6 +163,8 @@ class WorkerManager:
         self._secret = secret if isinstance(secret, str) else dict(secret)
         self._heartbeat_timeout = heartbeat_timeout
         self._retain_run = retain_run
+        self._workspace_worker = workspace_worker
+        self._bind_workspace_worker = bind_workspace_worker
         self._connecting: set[str] = set()
         self._workers: dict[str, WorkerConnection] = {}
         self._known_workers: dict[str, dict[str, Any]] = {}
@@ -347,11 +351,18 @@ class WorkerManager:
         self._validate_run(run_id, workspace_id)
         if self._workspace_reserved(run_id, workspace_id):
             raise WorkerUnavailable(f"Workspace for run {run_id} is already reserved")
+        owner = self._workspace_worker(workspace_id) if self._workspace_worker else None
+        if owner and worker_id and worker_id != owner:
+            raise WorkerUnavailable(f"Workspace is on worker {owner}; the requested worker cannot access it")
+        if owner:
+            worker_id = owner
         if worker_id is None:
             worker_id = self._default_worker_id()
         worker = self._workers.get(worker_id)
         if worker is None:
             raise WorkerUnavailable(f"Worker {worker_id} is offline")
+        if self._workspace_worker and worker.capabilities.get("session_workspace") is not True:
+            raise WorkerUnavailable(f"Worker {worker_id} needs an update to support session workspaces")
         if worker_id in self._reservations:
             raise WorkerUnavailable(f"Worker {worker_id} is already running another task")
         self._reservations[worker_id] = _Reservation(run_id, workspace_id)
@@ -362,7 +373,9 @@ class WorkerManager:
                 self._reservations.pop(worker_id, None)
                 raise
         try:
-            await self._prepare(worker, "run.open", run_id, workspace_id)
+            await self._prepare(worker, "run.open", run_id, workspace_id, workspace_must_exist=bool(owner))
+            if self._bind_workspace_worker:
+                self._bind_workspace_worker(workspace_id, worker_id)
         except WorkerCallError:
             self._reservations.pop(worker_id, None)
             raise
@@ -376,6 +389,13 @@ class WorkerManager:
         *,
         on_reserved: Callable[[WorkerConnection], None],
     ) -> WorkerConnection:
+        owner = self._workspace_worker(workspace_id) if self._workspace_worker else None
+        if owner:
+            worker = self._workers.get(owner)
+            targets = ("desktop", "browser") if target == "auto" else (target,)
+            if worker and not any(self._matches_target(worker.capabilities, mode) for mode in targets):
+                raise WorkerUnavailable(f"Workspace is on worker {owner}, which does not match the requested target")
+            return await self.acquire(owner, run_id, workspace_id, on_reserved=on_reserved)
         targets = ("desktop", "browser") if target == "auto" else (target,)
         for mode in targets:
             worker_id = self._available_worker_id(mode)
@@ -396,7 +416,8 @@ class WorkerManager:
 
     def _available_worker_id(self, target: Literal["browser", "desktop"]) -> str | None:
         for worker_id, worker in sorted(self._workers.items()):
-            if worker_id not in self._reservations and self._matches_target(worker.capabilities, target):
+            if (worker_id not in self._reservations and self._matches_target(worker.capabilities, target)
+                    and (not self._workspace_worker or worker.capabilities.get("session_workspace") is True)):
                 return worker_id
         return None
 
@@ -432,15 +453,17 @@ class WorkerManager:
         ):
             raise WorkerUnavailable(f"Worker {worker_id} is reserved for another task")
         await self._prepare(worker, "run.resume", run_id, workspace_id)
+        if self._bind_workspace_worker:
+            self._bind_workspace_worker(workspace_id, worker_id)
         return worker
 
     async def _prepare(
-        self, worker: WorkerConnection, method: str, run_id: str, workspace_id: str
+        self, worker: WorkerConnection, method: str, run_id: str, workspace_id: str, *, workspace_must_exist: bool = False
     ) -> None:
         metadata = await worker.request(
             secrets.token_hex(16),
             method,
-            {"run_id": run_id, "workspace_id": workspace_id},
+            {"run_id": run_id, "workspace_id": workspace_id, "workspace_must_exist": workspace_must_exist},
             60,
         )
         self._set_metadata(worker, metadata)
@@ -470,7 +493,7 @@ class WorkerManager:
 
     def _workspace_reserved(self, run_id: str, workspace_id: str, *, except_worker: str | None = None) -> bool:
         return any(
-            key != except_worker and item.run_id == run_id and item.workspace_id == workspace_id
+            key != except_worker and item.workspace_id == workspace_id
             for key, item in self._reservations.items()
         )
 

@@ -340,7 +340,8 @@ class Agent:
 
             try:
                 if isinstance(llm, OpenAICompatible):
-                    reply = await llm.stream_complete(messages, tools, on_delta=on_delta, retries=retries)
+                    reply = await llm.stream_complete(messages, tools, on_delta=on_delta, retries=retries,
+                                                      include_model_info=True)
                 elif stream_complete is not None:
                     reply = await stream_complete(messages, tools, on_delta=on_delta)
                 else:

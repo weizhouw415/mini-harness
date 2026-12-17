@@ -21,7 +21,7 @@ mini-harness trace RUN_ID
 mini-harness compact RUN_ID
 ```
 
-CLI 默认与网页一样按操作自动选择环境。需要固定到指定节点时仍可使用 `--worker WORKER_ID`，用 `--session SESSION_ID` 可以延续会话。所需环境忙碌或离线时任务会暂停，待环境可用后可用 `mini-harness resume RUN_ID` 继续。已经绑定的操作需要原 Worker 和原工作区。如果 Worker 进程重启并丢失工作区，请启动新 Run。断线发生在操作发出之后时，轨迹会记录结果未知，Agent 可以先观察再决定下一步。用 `mini-harness cancel RUN_ID` 取消并释放节点。
+CLI 默认与网页一样按操作自动选择环境。需要固定到指定节点时仍可使用 `--worker WORKER_ID`，用 `--session SESSION_ID` 可以延续会话。同一会话跨轮保留工作区文件，首次使用后绑定原 Worker；所需 Worker 忙碌或离线时任务会暂停，待环境可用后可用 `mini-harness resume RUN_ID` 继续。Worker 重启后工作区文件仍保留，但原 Run 的活动状态可能无法恢复；可取消原 Run 并在同一会话中继续。若工作区目录被删除或存储丢失，系统不会悄悄创建空目录冒充原工作区。断线发生在操作发出之后时，轨迹会记录结果未知，Agent 可以先观察再决定下一步。用 `mini-harness cancel RUN_ID` 取消并释放节点。
 
 `mini-harness run` 默认使用自动审批，可用 `--approval-mode manual` 或 `--approval-mode allow` 切换模式。`--wait` 遇到待审批操作时会返回 Run ID 和操作详情。用 `mini-harness approve RUN_ID CALL_ID allow` 放行，或用 `deny` 拒绝。通过 `mini-harness status RUN_ID` 查看后续状态。
 
