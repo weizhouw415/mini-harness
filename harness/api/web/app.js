@@ -1478,6 +1478,9 @@ let defaultModelBaseUrl = "https://api.openai.com/v1";
 
 async function loadModel() {
   modelConfig = await api("/ui/providers");
+  const provider = modelConfig.providers.find(item => item.id === modelConfig.active_provider_id);
+  setText($("current-model").querySelector("span"), provider?.model || "模型设置");
+  $("current-model").title = provider ? provider.name + " · " + provider.model + " · 模型设置" : "模型设置";
   if (!modelConfig.providers.length) {
     const defaults = await api("/ui/model");
     defaultModelBaseUrl = defaults.base_url || defaultModelBaseUrl;
@@ -2193,8 +2196,11 @@ $("new").addEventListener("click", () => {
   select("");
   $("task").focus();
 });
-$("example").addEventListener("click", () => {
-  $("task").value = "打开 https://example.com，截图并告诉我页面标题。";
+$("current-model").addEventListener("click", () => void openSettings());
+document.querySelector(".starters").addEventListener("click", event => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  $("task").value = button.dataset.prompt;
   preserveScroll(resizeComposer);
   updateSendControl();
   $("task").focus();

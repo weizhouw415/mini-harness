@@ -221,10 +221,10 @@
   .settings-panel-header { flex-wrap: wrap; }
 }
 
-@media (prefers-color-scheme: dark) {
+:where(html[data-theme="dark"]) {
   #model-dialog.settings-dialog { box-shadow: 0 24px 80px #0009; }
   #model-dialog .capability-option input[role="switch"] { background: #5d596c; }
-  #model-dialog .capability-option input[role="switch"]:checked { background: #8b79e4; }
+  #model-dialog .capability-option input[role="switch"]:checked { background: #5486ac; }
 }
 
 .settings-tab > span:last-child { display: grid; gap: 1px; line-height: 1.3; }

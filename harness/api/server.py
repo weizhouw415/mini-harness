@@ -286,6 +286,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         "index.html": "text/html",
         "logo.svg": "image/svg+xml",
         "app.js": "text/javascript",
+        "appearance.js": "text/javascript",
         "style.css": "text/css",
         "settings.css": "text/css",
         "markdown.js": "text/javascript",
