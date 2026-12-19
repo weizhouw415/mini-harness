@@ -16,10 +16,10 @@ RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir --no-index --find-links=/wheels 'mini-harness[cloud]' \
     && useradd --create-home --uid 10001 worker \
-    && install -d -m 0700 -o worker -g worker /skills
+    && install -d -m 0700 -o worker -g worker /skills /workspaces
 
 ENV PYTHONUNBUFFERED=1 \
-    MINI_WORKER_WORKSPACE_ROOT=/tmp/mini-harness-worker \
+    MINI_WORKER_WORKSPACE_ROOT=/workspaces \
     MINI_CLOUD_BROWSER_EXECUTABLE=/usr/bin/chromium-headless-shell \
     XDG_CACHE_HOME=/tmp/.cache \
     XDG_CONFIG_HOME=/tmp/.config

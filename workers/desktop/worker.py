@@ -17,7 +17,7 @@ from workers.common.actions import GUI_ACTIONS, point_fields, scroll_deltas, tex
 from workers.common.artifacts import add_artifact_content, artifact_requests, stage_upload
 from workers.common.computer_cli import run_computer_cli
 from workers.common.config import env_flag
-from workers.common.filesystem import remove_tree
+from workers.common.filesystem import session_workspace
 from workers.common.shell import host_bash_path, run_shell, windows_bash_arguments, windows_environment
 
 
@@ -62,8 +62,10 @@ class WorkerBackend:
         actions = list(ACTIONS) if self.desktop_enabled else []
         return {
             "environment": self.environment, "desktop": True, "bash": self.bash_enabled,
+            "operating_system": {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "unknown"),
             "safe_bash_path": True,
             "artifact_workspace": self.desktop_enabled, "cli_capability_toggles": True,
+            "session_workspace": True,
             "computer": self.desktop_enabled, "computer_cli": self.desktop_enabled,
             "download": False, "upload": False,
             "actions": actions, "computer_targets": {"desktop": actions},
@@ -84,14 +86,13 @@ class WorkerBackend:
         if self.pause_file.exists():
             raise PermissionError("Desktop worker is paused. Resume it locally before continuing")
 
-    async def open_run(self, run_id: str, workspace_id: str) -> None:
+    async def open_run(self, run_id: str, workspace_id: str, *, must_exist: bool = False) -> None:
         self.check_available()
         if run_id in self._runs and not self._runs[run_id].closed:
             return
         if self._runs:
             raise RuntimeError("This desktop worker already has an active run")
-        self.workspace_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._runs[run_id] = Run(Path(tempfile.mkdtemp(prefix="run-", dir=self.workspace_root)))
+        self._runs[run_id] = Run(session_workspace(self.workspace_root, workspace_id, must_exist=must_exist))
 
     def _get_run(self, run_id: str) -> Run:
         try:
@@ -358,7 +359,6 @@ class WorkerBackend:
             return
         run.closed = True
         async with run.lock:
-            await asyncio.to_thread(remove_tree, run.path)
             self._runs.pop(run_id, None)
 
     async def close(self) -> None:

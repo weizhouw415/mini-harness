@@ -7,7 +7,7 @@ import ipaddress
 import logging
 import os
 import secrets
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,9 +19,12 @@ from harness.execution.protocol import (
     ARTIFACT_CHUNK_BYTES,
     HANDSHAKE_TIMEOUT,
     IMAGE_TYPES,
+    MAX_BASH_TIMEOUT,
+    MAX_BROWSER_VIEWERS,
     MAX_CALLS_PER_RUN,
     MAX_IMAGE_BYTES,
     MAX_JSON_BYTES,
+    MAX_STREAM_FRAME_CHARS,
     VERSION,
     ExecutionBackend,
     authentication_proof,
@@ -93,6 +96,11 @@ class _Runtime:
         run_id = params.get("run_id")
         if not is_identifier(run_id):
             raise ValueError("Invalid run ID")
+        if method == "browser.frame":
+            frame = getattr(self.backend, "browser_frame", None)
+            if frame is None or self.active_run is None or self.active_run["run_id"] != run_id:
+                return {}
+            return await frame(run_id)
         if method == "run.close" and self.active_run and self.active_run["run_id"] == run_id:
             # Interrupt the backend call before waiting on the lock held by that call.
             for operation, owner in self.operations.items():
@@ -110,7 +118,10 @@ class _Runtime:
                     raise ValueError("The original workspace is unavailable. Start a new run.")
                 if self.active_run is not None:
                     raise ValueError("Worker already has an active run")
-                await self.backend.open_run(run_id, workspace_id)
+                if params.get("workspace_must_exist") is True:
+                    await self.backend.open_run(run_id, workspace_id, must_exist=True)
+                else:
+                    await self.backend.open_run(run_id, workspace_id)
                 self.active_run = requested_run
                 self.call_ids.clear()
                 return await self._run_metadata()
@@ -145,8 +156,8 @@ class _Runtime:
                 timeout = params.get("timeout")
                 if not isinstance(command, str) or not command.strip():
                     raise ValueError("Bash requires a command")
-                if type(timeout) is not int or not 1 <= timeout <= 3600:
-                    raise ValueError("Bash timeout must be between 1 and 3600 seconds")
+                if type(timeout) is not int or not 1 <= timeout <= MAX_BASH_TIMEOUT:
+                    raise ValueError(f"Bash timeout must be between 1 and {MAX_BASH_TIMEOUT} seconds")
                 cli_capabilities = params.get("cli_capabilities")
                 if cli_capabilities is not None and (
                     not isinstance(cli_capabilities, dict)
@@ -305,9 +316,44 @@ async def _client_session(
 ) -> None:
     send_lock = asyncio.Lock()
     heartbeat = asyncio.create_task(_heartbeat(websocket, send_lock, interval))
+    streams: dict[str, asyncio.Task] = {}
+
+    async def stream_browser(stream_id: str, run_id: str):
+        async def send(event, **fields):
+            async with send_lock:
+                await websocket.send(encode({"event": event, "stream_id": stream_id, **fields}))
+
+        try:
+            frames = getattr(runtime.backend, "browser_frames", None)
+            if frames and runtime.active_run and runtime.active_run["run_id"] == run_id:
+                async with aclosing(frames(run_id)) as source:
+                    async for data in source:
+                        if len(data) <= MAX_STREAM_FRAME_CHARS:
+                            await send("browser.frame", data=data)
+                            await asyncio.sleep(0.08)
+        except ConnectionClosed:
+            return
+        except Exception:
+            _LOG.warning("Unable to stream the browser preview", exc_info=True)
+        with suppress(ConnectionClosed):
+            await send("browser.end")
+
     try:
         async for frame in websocket:
             request = decode(frame)
+            event = request.get("event")
+            if event in ("browser.subscribe", "browser.unsubscribe"):
+                stream_id, run_id = request.get("stream_id"), request.get("run_id")
+                if not is_identifier(stream_id) or not is_identifier(run_id):
+                    raise ValueError("Invalid browser stream request")
+                if event == "browser.unsubscribe":
+                    if stream_id in streams:
+                        streams[stream_id].cancel()
+                elif stream_id not in streams and len(streams) < MAX_BROWSER_VIEWERS:
+                    task = asyncio.create_task(stream_browser(stream_id, run_id))
+                    streams[stream_id] = task
+                    task.add_done_callback(lambda _, key=stream_id: streams.pop(key, None))
+                continue
             call_id = request.get("id")
             method = request.get("method")
             params = request.get("params")
@@ -321,8 +367,10 @@ async def _client_session(
             runtime.pending.add(task)
             task.add_done_callback(runtime.pending.discard)
     finally:
-        heartbeat.cancel()
-        await asyncio.gather(heartbeat, return_exceptions=True)
+        tasks = (heartbeat, *streams.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def serve_worker(

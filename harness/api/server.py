@@ -12,10 +12,10 @@ from typing import Annotated, Literal
 from urllib.parse import unquote
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from harness.artifacts.files import MAX_FILE_BYTES, MAX_UPLOADS, file_name
@@ -23,9 +23,9 @@ from harness.channels.feishu import FeishuService, FeishuSettings, MAX_TASK_LENG
 from harness.channels.feishu_registration import FeishuRegistration, RegistrationMode
 from harness.channels.feishu_transport import FeishuTransport
 from harness.config import CapabilityConfig, MemoryConfig, ModelConfig, Settings
-from harness.core.agent import Agent
+from harness.core.agent import Agent, TERMINAL_STATUSES
 from harness.core.llm import ModelError, OpenAICompatible
-from harness.execution.router import WorkerCallError, WorkerDisconnected, WorkerManager, WorkerTarget, WorkerUnavailable
+from harness.execution.router import WorkerManager, WorkerTarget, WorkerUnavailable, desktop_workspace_id
 from harness.skills.migration import migrate_skill_catalog
 from harness.storage.sqlite import Conflict, NotFound, RunStore, SessionChannel
 from harness.memory.store import MemoryStore
@@ -39,6 +39,7 @@ class RunRequest(BaseModel):
     session_id: str | None = None
     worker_id: str | None = None
     worker_target: WorkerTarget | None = None
+    route_by_tool: StrictBool = False
     approval_mode: Literal["manual", "auto", "allow"] | None = None
     upload_ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(
         default_factory=list, max_length=MAX_UPLOADS,
@@ -135,13 +136,16 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             run = store.get(run_id)
         except NotFound:
             return False
-        return (
-            run["worker_id"] == worker_id and run["workspace_id"] == workspace_id
-            and run["status"] in {"queued", "running", "awaiting_approval", "paused"}
-        )
+        if run["status"] in TERMINAL_STATUSES:
+            return False
+        if run["worker_id"] == worker_id and run["workspace_id"] == workspace_id:
+            return True
+        return (run["route_by_tool"] and run["desktop_worker_id"] == worker_id
+                and desktop_workspace_id(run["workspace_id"]) == workspace_id)
 
     workers = (worker_manager if worker_manager is not None
-               else WorkerManager(settings.worker_secret, retain_run=retain_run))
+               else WorkerManager(settings.worker_secret, retain_run=retain_run,
+                                  workspace_worker=store.workspace_worker, bind_workspace_worker=store.bind_workspace_worker))
     migrate_skill_catalog(settings.data_dir / "skills", settings.skills_dir)
     llm = llm if llm is not None else OpenAICompatible(model_config)
     agent = Agent(settings, store, workers, llm, capability_config=capability_config,
@@ -152,6 +156,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     def start(task: str, session_id: str | None, worker_id: str | None,
               approval_mode: Literal["manual", "auto", "allow", "legacy"] = "legacy",
               upload_ids: list[str] | None = None, *, worker_target: WorkerTarget | None = None,
+              route_by_tool: bool = False,
               memory_input: str | None = None, run_id: str | None = None, channel: SessionChannel = "web"):
         if upload_ids and not task.strip():
             task = "请查看我上传的附件。"
@@ -159,8 +164,11 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             raise HTTPException(422, f"The task must contain 1 to {MAX_TASK_LENGTH} characters.")
         if worker_id is not None and worker_target is not None:
             raise HTTPException(422, "Specify either worker_id or worker_target.")
+        if route_by_tool and (worker_id is not None or worker_target is not None):
+            raise HTTPException(422, "Tool routing cannot be combined with a fixed worker_id or worker_target.")
         run = store.create(task, session_id, worker_id, approval_mode, upload_ids=upload_ids,
-                           worker_target=worker_target, memory_input=memory_input if memory_input is not None else task,
+                           worker_target=worker_target, route_by_tool=route_by_tool,
+                           memory_input=memory_input if memory_input is not None else task,
                            run_id=run_id, channel=channel)
         agent.schedule(run["id"])
         return store.get(run["id"], include_files=True)
@@ -188,13 +196,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        run = store.get(run_id)
-        if run["worker_id"]:
-            try:
-                await workers.release(run["worker_id"], run_id)
-            except (WorkerUnavailable, WorkerDisconnected, WorkerCallError):
-                pass
-        return run
+        await agent.release(run_id)
+        return store.get(run_id)
 
     feishu = FeishuService(store, start_feishu, feishu_transport_factory, decide_feishu,
                            model_config=model_config, cancel_task=cancel_task)
@@ -283,6 +286,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         "index.html": "text/html",
         "logo.svg": "image/svg+xml",
         "app.js": "text/javascript",
+        "appearance.js": "text/javascript",
         "style.css": "text/css",
         "settings.css": "text/css",
         "markdown.js": "text/javascript",
@@ -377,6 +381,57 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     async def memory_profile(session_id: str):
         items = memory_store.search(session_id, limit=100, include_global=memory_config.values["personal"])
         return [item for item in items if item["kind"] == "preference"][:10]
+
+    def require_history_enabled():
+        if not memory_config.values["enabled"]:
+            raise HTTPException(403, "Memory is disabled in settings.")
+
+    @app.get("/v1/memory/history/recent", dependencies=control)
+    async def recent_history(session_id: str, limit: int = Query(default=10, ge=1, le=20)):
+        require_history_enabled()
+        return await asyncio.to_thread(memory_store.history.recent, session_id, limit=limit,
+                                       include_global=memory_config.values["personal"])
+
+    @app.get("/v1/memory/history/search", dependencies=control)
+    async def search_history(session_id: str, q: str = Query(min_length=1, max_length=500),
+                             limit: int = Query(default=5, ge=1, le=20)):
+        require_history_enabled()
+        try:
+            return await asyncio.to_thread(memory_store.history.search, session_id, q, limit=limit,
+                                           include_global=memory_config.values["personal"])
+        except NotFound:
+            raise
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get("/v1/memory/history/{run_id}", dependencies=control)
+    async def get_history(run_id: str, session_id: str, q: str = Query(default="", max_length=500)):
+        require_history_enabled()
+        try:
+            return await asyncio.to_thread(memory_store.history.get, session_id, run_id, query=q,
+                                           include_global=memory_config.values["personal"])
+        except NotFound:
+            raise
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get("/v1/memory/history/{run_id}/events/{seq}", dependencies=control)
+    async def get_history_event(run_id: str, seq: int, session_id: str, offset: int = Query(default=0, ge=0)):
+        require_history_enabled()
+        try:
+            return await asyncio.to_thread(memory_store.history.event, session_id, run_id, seq, offset=offset,
+                                           include_global=memory_config.values["personal"])
+        except NotFound:
+            raise
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get("/v1/memory/history/{run_id}/fields/{field}", dependencies=control)
+    async def get_history_field(run_id: str, field: Literal["task", "output"], session_id: str,
+                                offset: int = Query(default=0, ge=0)):
+        require_history_enabled()
+        return await asyncio.to_thread(memory_store.history.field, session_id, run_id, field, offset=offset,
+                                       include_global=memory_config.values["personal"])
 
     @app.get("/v1/memory/{memory_id}", dependencies=control)
     async def get_memory(memory_id: str, session_id: str):
@@ -578,7 +633,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     @app.post("/v1/runs", status_code=202, dependencies=control)
     async def start_run(request: RunRequest):
         return start(request.task, request.session_id, request.worker_id, request.approval_mode or "legacy",
-                     request.upload_ids, worker_target=request.worker_target)
+                     request.upload_ids, worker_target=request.worker_target, route_by_tool=request.route_by_tool)
 
     @app.get("/v1/runs", dependencies=control)
     async def list_runs():
@@ -595,6 +650,52 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     @app.get("/v1/runs/{run_id}", dependencies=control)
     async def get_run(run_id: str):
         return store.get(run_id, include_files=True)
+
+    @app.get("/v1/runs/{run_id}/browser/stream", dependencies=control)
+    async def browser_stream(run_id: str):
+        store.get(run_id)
+
+        async def events():
+            loop = asyncio.get_running_loop()
+            while (run := store.get(run_id))["status"] not in TERMINAL_STATUSES:
+                if run["worker_id"]:
+                    try:
+                        async with workers.watch_browser(run["worker_id"], run_id) as frames:
+                            check_status_at = loop.time()
+                            while True:
+                                if loop.time() >= check_status_at:
+                                    if store.get(run_id)["status"] in TERMINAL_STATUSES:
+                                        yield b"event: end\ndata: done\n\n"
+                                        return
+                                    check_status_at = loop.time() + 0.5
+                                try:
+                                    frame = await asyncio.wait_for(frames.get(), 1)
+                                except TimeoutError:
+                                    yield b": keepalive\n\n"
+                                    continue
+                                if frame is None:
+                                    break
+                                yield f"data: {frame}\n\n".encode("ascii")
+                    except WorkerUnavailable:
+                        pass
+                yield b": waiting for browser\n\n"
+                await asyncio.sleep(0.5)
+            yield b"event: end\ndata: done\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream", headers={
+            "Cache-Control": "no-store", "X-Accel-Buffering": "no",
+        })
+
+    @app.get("/v1/runs/{run_id}/browser", dependencies=control)
+    async def browser_view(run_id: str):
+        run = store.get(run_id)
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        path = store.browser_frame_path(run_id)
+        if path.is_file():
+            return FileResponse(path, media_type="image/jpeg", headers={**headers, "X-Browser-Frame": "final"})
+        if frame := await agent.browser_frame(run):
+            return Response(frame, media_type="image/jpeg", headers={**headers, "X-Browser-Frame": "live"})
+        return Response(status_code=204, headers=headers)
 
     @app.get("/v1/runs/{run_id}/skill-review", dependencies=control)
     async def get_skill_review(run_id: str):
@@ -652,6 +753,14 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     @app.post("/v1/runs/{run_id}/cancel", dependencies=control)
     async def cancel_run(run_id: str):
         return await cancel_task(run_id)
+
+    @app.post("/v1/runs/{run_id}/compact", status_code=202, dependencies=control)
+    async def compact_run(run_id: str):
+        run = store.get(run_id)
+        if run["status"] not in {"queued", "running", "paused", "awaiting_approval"}:
+            raise Conflict("Only an active or paused run can schedule context compaction.")
+        store.event(run_id, "compaction_requested", {"source": "api"})
+        return run
 
     @app.post("/v1/chat/completions", dependencies=protected)
     async def chat(request: ChatRequest):

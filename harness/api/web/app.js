@@ -20,11 +20,11 @@ const actionLabels = {
   allow: ["approving", "正在提交审批"],
   deny: ["approving", "正在提交审批"],
 };
-const approvalToolNames = { bash: "终端命令", computer_use: "界面操作" };
-const computerTargetNames = { browser: "后台浏览器", desktop: "当前桌面" };
+const approvalToolNames = { bash: "终端命令", browser_use: "浏览器操作", computer_use: "界面操作" };
+const computerTargetNames = { browser: "内置浏览器", desktop: "当前桌面" };
+const guiTools = new Set(["browser_use", "computer_use"]);
 const actionButtons = [...document.querySelectorAll("[data-action]")];
 const idPattern = /^[a-f0-9]{32}$/;
-const workerNames = { desktop: "桌面", browser: "云端浏览器" };
 const approvalHints = {
   manual: "每次工具调用都等你确认",
   auto: "日常操作自动通过，rm -rf 等高风险命令需确认",
@@ -52,12 +52,12 @@ let scrollToLatest = false;
 let conversationLoading = false;
 const turns = new Map();
 let filePreview = null;
-const filePanelOverlay = matchMedia("(max-width: 1120px)");
+let browserPreview = null;
+const sidePanelOverlay = matchMedia("(max-width: 1120px)");
 let revision = 0;
 let overviewPolling = false;
 let detailRevision = -1;
 let historyKey = "";
-const readyWorkers = new Set();
 const urls = new Set();
 const visibleHistoryTurns = new IntersectionObserver((entries) => {
   for (const { target, isIntersecting } of entries) {
@@ -101,7 +101,7 @@ function requestErrorMessage(path, status, data) {
     // Only show known field names and fixed messages, never server-provided input values.
     const fields = new Set(["name", "model", "base_url", "api_key", "view", "register", "computer_use", "enabled", "automatic", "personal",
       "app_id", "app_secret", "allowed_open_ids",
-      "task", "worker_id", "worker_target", "approval_mode", "session_id", "upload_ids", "command", "timeout"]);
+      "task", "route_by_tool", "approval_mode", "session_id", "upload_ids", "command", "timeout"]);
     const field = (Array.isArray(details[0].loc) ? details[0].loc : []).find((part) => fields.has(part));
     const kind = String(details[0].type || "");
     const reason = kind === "missing" ? "缺少必填内容" :
@@ -113,14 +113,14 @@ function requestErrorMessage(path, status, data) {
   return "请求失败 (" + status + ")";
 }
 
-async function request(path, { method = "GET", body, extraHeaders, timeout = 12000 } = {}) {
+async function request(path, { method = "GET", body, extraHeaders, timeout = 12000, signal = AbortSignal.timeout(timeout) } = {}) {
   const headers = { "X-Harness-UI": "1", ...extraHeaders };
   if (body !== undefined && !(body instanceof Blob)) {
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(body);
   }
   const response = await fetch(path, {
-    method, headers, body, cache: "no-store", signal: AbortSignal.timeout(timeout),
+    method, headers, body, cache: "no-store", signal,
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
@@ -203,11 +203,6 @@ function pendingApprovalMode() {
   return Boolean(run && approvalUpdates.has(run.id));
 }
 
-function workerAvailable() {
-  const target = $("worker").value;
-  return target === "auto" ? readyWorkers.size > 0 : readyWorkers.has(target);
-}
-
 function setText(node, content) {
   if (node.textContent !== content) node.textContent = content;
 }
@@ -216,7 +211,7 @@ function updateSendControl() {
   const pending = Boolean(pendingSubmission());
   const button = $("send");
   button.disabled = conversation.channel === "feishu" ||
-    !($("task").value.trim() || conversation.files.length) || !workerAvailable() || pending ||
+    !($("task").value.trim() || conversation.files.length) || pending ||
     (!conversation.key.startsWith("draft/") && !run) || active.has(run?.status) || Boolean(pendingAction());
   button.setAttribute("aria-busy", String(pending));
   button.setAttribute("aria-label", pending ? "正在发送" : "发送消息");
@@ -243,12 +238,16 @@ function showRunControls() {
   status.dataset.state = state;
   status.hidden = !label;
   setText(status, label);
+  $("open-workspace").hidden = !run;
+  if (browserPreview && browserPreview.runId !== run?.id) clearBrowserPreview();
+  if (!$("workspace-panel").hidden) startBrowserPreview();
+  renderWorkspaceLibrary();
   const approval = run?.approval;
   $("approval").hidden = !approval || run.status !== "awaiting_approval";
   const tool = approval?.tool;
   const toolName = Object.hasOwn(approvalToolNames, tool) ? approvalToolNames[tool] : tool || "";
   const args = approval?.arguments;
-  const target = tool === "computer_use" ? computerTargetName(args) : "";
+  const target = guiTools.has(tool) ? computerTargetName(args) : "";
   const desktopInput = target && args.target === "desktop"
     && ["click", "double_click", "right_click", "move", "drag", "type", "press", "key", "scroll"].includes(args.action);
   const toolDetails = [toolName, target, desktopInput ? "会使用鼠标或键盘" : ""].filter(Boolean);
@@ -295,7 +294,7 @@ function select(hash, initial = null) {
   }
   for (const url of urls) URL.revokeObjectURL(url);
   urls.clear();
-  closeFilePanel(false);
+  closeWorkspace(false);
   visibleHistoryTurns.disconnect();
   turns.clear();
   $("turns").replaceChildren();
@@ -353,21 +352,7 @@ function showHistory() {
 }
 
 function showWorkers(workers) {
-  const online = workers.filter((worker) => worker.connected);
-  connection(online.length);
-  const desktops = workers.filter((worker) => ["macos-desktop", "windows-desktop"].includes(worker.environment)
-    && worker.capabilities?.computer === true);
-  const browsers = workers.filter((worker) => worker.environment === "cloud-browser");
-  const workerSelect = $("worker");
-  readyWorkers.clear();
-  for (const [mode, candidates] of Object.entries({ desktop: desktops, browser: browsers })) {
-    const ready = candidates.some((worker) => worker.connected && !worker.run_id);
-    if (ready) readyWorkers.add(mode);
-    const availability = ready ? "" : candidates.some((worker) => worker.connected) ? "（忙碌）" : "（离线）";
-    const option = [...workerSelect.options].find((item) => item.value === mode);
-    setText(option, workerNames[mode] + availability);
-  }
-  updateSendControl();
+  connection(workers.filter((worker) => worker.connected).length);
 }
 
 async function showScreenshot(container, name, id) {
@@ -434,39 +419,137 @@ function releaseFilePreview() {
   filePreview = null;
 }
 
-function syncFilePanelMode() {
-  const panel = $("file-panel");
-  const overlay = filePanelOverlay.matches && !panel.hidden;
+function syncSidePanelMode() {
+  const panel = $("workspace-panel");
+  const overlay = sidePanelOverlay.matches && !panel.hidden;
   $("sidebar").inert = overlay;
   document.querySelector("main").inert = overlay;
-  $("file-panel-scrim").hidden = !overlay;
+  $("side-panel-scrim").hidden = !overlay;
   if (overlay) {
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-modal", "true");
-    if (!panel.contains(document.activeElement)) $("close-file").focus({ preventScroll: true });
+    if (!panel.contains(document.activeElement)) $("close-workspace").focus({ preventScroll: true });
   } else {
     panel.removeAttribute("role");
     panel.removeAttribute("aria-modal");
   }
 }
 
-function toggleFilePanel(open) {
+function toggleSidePanel(open) {
   preserveScroll(() => {
-    $("file-panel").hidden = !open;
-    document.body.classList.toggle("file-panel-open", open);
-    syncFilePanelMode();
+    $("workspace-panel").hidden = !open;
+    $("open-workspace").setAttribute("aria-expanded", String(open));
+    document.body.classList.toggle("side-panel-open", open);
+    syncSidePanelMode();
     resizeComposer();
   });
 }
 
-function closeFilePanel(restoreFocus = true) {
-  if (!filePreview) return;
-  const trigger = filePreview.trigger;
+function showWorkspace() {
+  if ($("workspace-panel").hidden) {
+    toggleSidePanel(true);
+    $("workspace-panel").querySelector(".workspace-content").scrollTop = 0;
+  }
+  startBrowserPreview();
+  renderWorkspaceLibrary();
+}
+
+function showLibrary() {
   releaseFilePreview();
   $("file-preview").replaceChildren();
   $("file-version").replaceChildren();
-  toggleFilePanel(false);
-  if (restoreFocus) (trigger.getClientRects().length ? trigger : $("scroll")).focus({ preventScroll: true });
+  $("workspace-file-detail").hidden = true;
+  showWorkspace();
+}
+
+function clearBrowserPreview() {
+  if (!browserPreview) return;
+  browserPreview.controller.abort();
+  clearTimeout(browserPreview.timer);
+  if (browserPreview.url) URL.revokeObjectURL(browserPreview.url);
+  browserPreview = null;
+  $("browser-frame").removeAttribute("src");
+  $("browser-frame").hidden = true;
+}
+
+function closeWorkspace(restoreFocus = true) {
+  if ($("workspace-panel").hidden) return;
+  const trigger = filePreview?.trigger;
+  clearBrowserPreview();
+  releaseFilePreview();
+  $("file-preview").replaceChildren();
+  $("file-version").replaceChildren();
+  $("workspace-file-detail").hidden = true;
+  toggleSidePanel(false);
+  if (restoreFocus) {
+    const fallback = $("open-workspace").hidden ? $("task") : $("open-workspace");
+    (trigger?.getClientRects().length && !$("workspace-panel").contains(trigger) ? trigger : fallback)
+      .focus({ preventScroll: true });
+  }
+}
+
+function paintBrowserFrame(preview, data) {
+  const binary = atob(data);
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const image = $("browser-frame");
+  const previous = preview.url;
+  preview.url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+  image.src = preview.url;
+  image.hidden = false;
+  if (previous) URL.revokeObjectURL(previous);
+  setText($("browser-frame-status"), "正在直播浏览器画面");
+}
+
+async function streamBrowser(preview) {
+  try {
+    const response = await request(`/v1/runs/${preview.runId}/browser/stream`, {
+      signal: preview.controller.signal,
+    });
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let buffer = "";
+      while (browserPreview === preview) {
+        const { value, done } = await reader.read();
+        if (done || browserPreview !== preview) break;
+        const messages = (buffer + value).split("\n\n");
+        buffer = messages.pop();
+        for (const message of messages) {
+          if (message.startsWith("data: ")) paintBrowserFrame(preview, message.slice(6));
+          if (message.startsWith("event: end\n")) {
+            setText($("browser-frame-status"), "本轮实时预览已结束");
+            return;
+          }
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  } catch (error) {
+    if (browserPreview !== preview) return;
+    if (error.status && error.status < 500) {
+      setText($("browser-frame-status"), "无法连接实时预览 · " + error.message);
+      return;
+    }
+  }
+  if (browserPreview !== preview) return;
+  if (active.has(run?.status)) {
+    setText($("browser-frame-status"), "连接中断，正在重连…");
+    preview.timer = setTimeout(() => streamBrowser(preview), 1500);
+  } else {
+    setText($("browser-frame-status"), "本轮实时预览已结束");
+  }
+}
+
+function startBrowserPreview() {
+  if (!run) {
+    setText($("browser-frame-status"), "发起网页任务后，实时画面会显示在这里。");
+    return;
+  }
+  if (browserPreview) return;
+  const preview = { runId: run.id, controller: new AbortController() };
+  browserPreview = preview;
+  setText($("browser-frame-status"), "等待 Agent 打开网页…");
+  void streamBrowser(preview);
 }
 
 async function showFile(file, runId, trigger, { localFile, versions = [file] } = {}) {
@@ -492,9 +575,12 @@ async function showFile(file, runId, trigger, { localFile, versions = [file] } =
   $("download-file").disabled = false;
   content.dataset.kind = type.startsWith("image/") ? "image" : type || "file";
   content.replaceChildren(element("p", type ? "正在读取预览…" : "下载原件后查看文件内容。", "file-preview-note"));
-  if ($("file-panel").hidden) toggleFilePanel(true);
-  content.parentElement.scrollTop = 0;
-  if (moveFocus) $("close-file").focus({ preventScroll: true });
+  $("workspace-file-detail").hidden = false;
+  showWorkspace();
+  if (moveFocus) {
+    $("back-to-files").focus({ preventScroll: true });
+    $("workspace-file-detail").scrollIntoView({ block: "start" });
+  }
   if (!type) return;
   try {
     const limit = type === "text" && file.size > textPreviewLimit ? textPreviewLimit : undefined;
@@ -524,7 +610,7 @@ function bindFileTrigger(button, file, runId, options = {}) {
   const { localFile, versions = [file] } = options;
   const selected = Boolean(filePreview && filePreview.runId === runId && (localFile
     ? filePreview.localFile === localFile : versions.some((version) => version.id === filePreview.file.id)));
-  button.setAttribute("aria-controls", "file-panel");
+  button.setAttribute("aria-controls", "workspace-file-detail");
   button.setAttribute("aria-expanded", String(selected));
   if (selected) filePreview.trigger = button;
   button.addEventListener("click", () => void showFile(file, runId, button, options));
@@ -634,23 +720,41 @@ function artifactGroup(files, source, runId, expanded) {
   return section;
 }
 
+function renderWorkspaceLibrary() {
+  const library = $("workspace-library");
+  const rounds = [...turns.entries()].reverse().filter(([, view]) => view.deliveries?.length);
+  const key = JSON.stringify(rounds.map(([id, view]) => [id, view.deliveryKey]));
+  if (library.dataset.key === key) return;
+  library.dataset.key = key;
+  const contents = rounds.map(([id, view]) => {
+    const section = element("section", undefined, "workspace-round");
+    const title = element("h3", view.task.trim().split("\n")[0] || "附件任务");
+    title.title = title.textContent;
+    section.dataset.runId = id;
+    section.append(title);
+    for (const source of ["output", "preview"]) {
+      const files = view.deliveries.filter((file) => file.source === source);
+      if (files.length) section.append(artifactGroup(files, source, id, false));
+    }
+    return section;
+  });
+  library.replaceChildren(...(contents.length ? contents : [
+    element("p", "本对话的交付文件和运行预览会出现在这里。", "workspace-empty"),
+  ]));
+}
+
 function renderTurnFiles(view, value) {
-  const files = value.files;
-  if (!Array.isArray(files)) return;
-  const key = JSON.stringify(files);
-  if (view.filesKey === key) return;
-  view.filesKey = key;
-  const uploads = files.filter((file) => file.source === "upload");
-  const outputs = files.filter((file) => file.source === "output");
-  const previews = files.filter((file) => file.source === "preview");
-  view.uploads.hidden = !uploads.length;
-  view.outputs.hidden = !outputs.length && !previews.length;
-  view.uploads.replaceChildren(...uploads.map((file) => fileCard(file, value.id)));
-  const expanded = Boolean(view.outputFiles.querySelector(".artifact-more[open]"));
-  const groups = [];
-  if (outputs.length) groups.push(artifactGroup(outputs, "output", value.id, false));
-  if (previews.length) groups.push(artifactGroup(previews, "preview", value.id, expanded));
-  view.outputFiles.replaceChildren(...groups);
+  if (!Array.isArray(value.files)) return;
+  const uploads = value.files.filter((file) => file.source === "upload");
+  const uploadsKey = JSON.stringify(uploads);
+  if (view.uploadsKey !== uploadsKey) {
+    view.uploadsKey = uploadsKey;
+    view.uploads.hidden = !uploads.length;
+    view.uploads.replaceChildren(...uploads.map((file) => fileCard(file, value.id)));
+  }
+  view.deliveries = value.files.filter((file) => file.source === "output" || file.source === "preview");
+  view.deliveryKey = JSON.stringify(view.deliveries);
+  view.deliveryLink.hidden = !view.deliveries.length;
 }
 
 function assistantMessage(text) {
@@ -728,7 +832,7 @@ function refreshTraceStep(step, status) {
   const action = Object.hasOwn(traceActions, args.action) ? traceActions[args.action] : "操作电脑";
   const target = computerTargetName(args);
   const computerTitle = target ? target + " · " + action : action;
-  step.title.textContent = step.tool === "bash" ? "执行命令" : step.tool === "computer_use" ? computerTitle : step.tool || "工具操作";
+  step.title.textContent = step.tool === "bash" ? "执行命令" : guiTools.has(step.tool) ? computerTitle : step.tool || "工具操作";
   step.caption.textContent = result.error || args.command || args.url || args.path || args.key || args.selector
     || result.title || result.url || result.path || "";
   step.caption.hidden = !step.caption.textContent;
@@ -985,8 +1089,9 @@ function appendEvents(view, events, id) {
       view.skillReviewPending = ["queued", "running"].includes(data.status);
       view.skillReview.hidden = false;
       view.skillReview.textContent = (labels[data.status] || "技能复盘") + (data.name ? "：" + data.name : "") + (data.reason ? " · " + data.reason : "");
-    } else if (type === "worker_bound") {
-      addTraceEntry(view, "screen", "已连接 Worker", data.worker_id, event.created_at);
+    } else if (type === "worker_bound" || type === "desktop_bound") {
+      const target = data.capabilities?.environment === "cloud-browser" ? "内置浏览器环境" : "本机桌面环境";
+      addTraceEntry(view, "screen", "已连接" + target, data.worker_id, event.created_at);
     } else if (type === "model_retry") {
       view.generation?.reasoningRow?.entry.remove();
       view.generation?.update?.entry.remove();
@@ -994,11 +1099,27 @@ function appendEvents(view, events, id) {
       addTraceEntry(view, "activity", "模型请求失败，正在重试", `第 ${data.attempt} 次重试`, event.created_at);
     } else if (type === "model_compatibility" && data.reasoning_effort === "none") {
       addTraceEntry(view, "activity", "模型兼容模式", "该模型通过 Chat Completions 调用工具时已自动关闭推理。", event.created_at);
+    } else if (type === "model_compatibility" && data.image_input === "unsupported") {
+      view.generation?.reasoningRow?.entry.remove();
+      view.generation?.update?.entry.remove();
+      view.generation = null;
+      addTraceEntry(view, "activity", "模型不支持图片输入", "已告知模型无法查看图片，任务将继续执行。", event.created_at);
+    } else if (type === "context_compaction") {
+      view.generation?.reasoningRow?.entry.remove();
+      view.generation?.update?.entry.remove();
+      view.generation = null;
+      const title = data.reason === "context_overflow" ? "上下文超限，已自动压缩" : "上下文已压缩";
+      const detail = data.truncate ? "已摘要历史记录并截断大型工具结果，任务继续执行。" : "已摘要较早的执行记录，完整历史仍保留在工作区。";
+      addTraceEntry(view, "activity", title, detail, event.created_at);
     } else if (data.call_id && traceCallEvents.has(type)) {
       recordTraceCall(view, event, id);
       if (type === "tool_call") {
         view.phase = "tool";
         view.activeStep = view.calls.get(data.call_id);
+        if (data.tool === "browser_use" && id === run?.id && active.has(run.status) && !view.browserPreviewOffered) {
+          view.browserPreviewOffered = true;
+          if (!sidePanelOverlay.matches && $("workspace-panel").hidden) showWorkspace();
+        }
       } else if (type === "tool_result") {
         view.phase = "tool-result";
         view.activeStep = null;
@@ -1098,22 +1219,26 @@ function createTurn(value) {
   trace.append(summary, body);
 
   const answer = element("div", undefined, "turn-answer");
-  const outputs = element("section", undefined, "turn-outputs");
-  outputs.hidden = true;
-  const outputFiles = element("div");
-  const outputHeading = element("h3", undefined, "artifact-heading");
-  outputHeading.append(traceIcon("folder"), "运行产物");
-  outputs.append(outputHeading, outputFiles);
+  const deliveryLink = element("button", "在工作区查看本轮产物", "delivery-link");
+  deliveryLink.type = "button";
+  deliveryLink.hidden = true;
+  deliveryLink.setAttribute("aria-controls", "workspace-panel");
+  deliveryLink.addEventListener("click", () => {
+    showLibrary();
+    const round = [...$("workspace-library").children].find((item) => item.dataset.runId === value.id);
+    round?.querySelector("button")?.focus({ preventScroll: true });
+    round?.scrollIntoView({ block: "nearest" });
+  });
   const response = element("div", undefined, "turn-response");
   const skillReview = element("p", undefined, "skill-review-status");
   skillReview.hidden = true;
   skillReview.setAttribute("role", "status");
-  response.append(trace, answer, outputs, skillReview);
+  response.append(trace, answer, deliveryLink, skillReview);
   const prompt = promptMessage(value.task);
   node.append(prompt.node, response);
   const view = {
     node, trace, timeline, tracePending, traceError, traceCount, traceStatusLabel, answer, skillReview,
-    uploads: prompt.files, outputs, outputFiles,
+    uploads: prompt.files, task: value.task, deliveryLink,
     raw, traceTotals, rawEntries, after: 0, eventLog: [], logRendered: 0, calls: new Map(), plannedCalls: new Map(),
     toolCallCount: 0, modelResponseCount: 0,
   };
@@ -1353,6 +1478,9 @@ let defaultModelBaseUrl = "https://api.openai.com/v1";
 
 async function loadModel() {
   modelConfig = await api("/ui/providers");
+  const provider = modelConfig.providers.find(item => item.id === modelConfig.active_provider_id);
+  setText($("current-model").querySelector("span"), provider?.model || "模型设置");
+  $("current-model").title = provider ? provider.name + " · " + provider.model + " · 模型设置" : "模型设置";
   if (!modelConfig.providers.length) {
     const defaults = await api("/ui/model");
     defaultModelBaseUrl = defaults.base_url || defaultModelBaseUrl;
@@ -1924,7 +2052,7 @@ $("composer").addEventListener("submit", async (event) => {
   }
   revision++;
   const body = {
-    task, worker_target: $("worker").value,
+    task, route_by_tool: true,
     session_id: origin.key.startsWith("session/") ? origin.key.slice("session/".length) : null,
     approval_mode: $("approval-mode").value,
   };
@@ -2057,9 +2185,9 @@ function closeSidebar() {
 $("sidebar-scrim").addEventListener("click", closeSidebar);
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || $("model-dialog").open) return;
-  if (filePreview) {
+  if (!$("workspace-panel").hidden) {
     event.preventDefault();
-    closeFilePanel();
+    closeWorkspace();
   } else if ($("sidebar").classList.contains("open")) {
     closeSidebar();
   }
@@ -2068,8 +2196,11 @@ $("new").addEventListener("click", () => {
   select("");
   $("task").focus();
 });
-$("example").addEventListener("click", () => {
-  $("task").value = "打开 https://example.com，截图并告诉我页面标题。";
+$("current-model").addEventListener("click", () => void openSettings());
+document.querySelector(".starters").addEventListener("click", event => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  $("task").value = button.dataset.prompt;
   preserveScroll(resizeComposer);
   updateSendControl();
   $("task").focus();
@@ -2082,7 +2213,16 @@ $("approval-mode").addEventListener("change", () => {
   if (submission) submission.approvalMode = mode;
   else if (active.has(run?.status)) void updateApprovalMode(conversation, run.id, mode);
 });
-$("worker").addEventListener("change", updateSendControl);
+$("open-workspace").addEventListener("click", () => {
+  if ($("workspace-panel").hidden) showWorkspace();
+  else closeWorkspace();
+});
+$("close-workspace").addEventListener("click", () => closeWorkspace());
+$("back-to-files").addEventListener("click", () => {
+  const trigger = filePreview?.trigger;
+  showLibrary();
+  (trigger?.getClientRects().length && $("workspace-panel").contains(trigger) ? trigger : $("workspace-files-title")).focus();
+});
 $("attach").addEventListener("click", () => $("attachment-input").click());
 $("attachment-input").addEventListener("change", (event) => {
   const input = event.target;
@@ -2106,9 +2246,8 @@ $("attachment-input").addEventListener("change", (event) => {
   });
   updateSendControl();
 });
-$("close-file").addEventListener("click", () => closeFilePanel());
-$("file-panel-scrim").addEventListener("click", () => closeFilePanel());
-filePanelOverlay.addEventListener("change", syncFilePanelMode);
+$("side-panel-scrim").addEventListener("click", () => closeWorkspace());
+sidePanelOverlay.addEventListener("change", syncSidePanelMode);
 $("file-version").addEventListener("change", (event) => {
   const preview = filePreview;
   if (!preview) return;

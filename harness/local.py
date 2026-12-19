@@ -215,9 +215,6 @@ def main(*, headless: bool = False):
     worker_env.pop("HARNESS_API_TOKEN", None)
     browser_env = worker_env.copy()
     browser_env["MINI_WORKER_WORKSPACE_ROOT"] = str(browser_workspace)
-    if not browser_env.get("MINI_CLOUD_BROWSER_EXECUTABLE"):
-        if chrome := _chrome_executable(browser_env):
-            browser_env["MINI_CLOUD_BROWSER_EXECUTABLE"] = chrome
     if desktop:
         browser_env.setdefault("MINI_CLOUD_CHROMIUM_SANDBOX", "1")
     children = []

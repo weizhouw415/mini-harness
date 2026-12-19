@@ -17,12 +17,11 @@
 On macOS with Python 3.11 or later, run these commands from the repository root.
 
 ```bash
-harness_venv="$HOME/.mini-harness/venv"
-python3 -m venv "$harness_venv"
-source "$harness_venv/bin/activate"
-python -m pip install '.[desktop]'
-mini-harness local
+python3 -m venv .venv && .venv/bin/python -m pip install -e '.[desktop]'
+.venv/bin/mini-harness local
 ```
+
+After installation, run only the second line to start Mini Harness.
 
 The launcher enables local desktop control and Bash. Configure an OpenAI-compatible model in Settings (设置), then submit a task. [Open the local Web UI](http://127.0.0.1:8000/)
 
@@ -48,7 +47,7 @@ flowchart TD
     class Worker worker
 ```
 
-Each run stays on one worker and uses a single workspace. The agent uses `harness computer` to interact with the UI, `harness view` to inspect artifacts, and `harness register` to deliver files.
+The agent uses `harness browser` for websites and `harness computer` for the local desktop. Browser actions and Bash share the run's workspace. The web UI can display the private Chromium page while the agent works. Use `harness view` to inspect artifacts and `harness register` to deliver files. When the context outgrows the model window, earlier history is compacted automatically and the task continues; `harness compact` triggers it manually.
 
 ## Documentation
 
@@ -57,7 +56,7 @@ The detailed guides are in Simplified Chinese.
 | Guide | Covers |
 | --- | --- |
 | [Installation and deployment](doc/getting-started.md) | Desktop and headless setup, Docker, and model configuration |
-| [User guide](doc/usage.md) | Web UI, CLI, approvals, and artifacts |
+| [User guide](doc/usage.md) | Web UI, CLI, approvals, context compaction, and artifacts |
 | [Workers](doc/workers.md) | Desktop connections, browser workspaces, and the Computer CLI |
 | [Feishu IM integration](doc/feishu.md) | QR code and manual setup, direct-message commands, and attachments |
 | [Architecture](doc/architecture.md) | Single-tool design, model requests, and sessions |

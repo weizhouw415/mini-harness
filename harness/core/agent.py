@@ -10,12 +10,23 @@ from harness.artifacts.files import MAX_PREVIEWS
 from harness.artifacts.preview import preview
 from harness.config import Settings
 from harness.core.approval import ApprovalDecision, decide_approval
-from harness.core.context import DEFAULT_BASH_TIMEOUT, build_messages, build_tools
-from harness.core.llm import LLM, ModelError, ModelRetries, OpenAICompatible, TransientModelError, llm_for_provider
-from harness.core.multimodal import artifact_block, persist_content
-from harness.execution.computer_cli import COMPUTER_HELP, parse_computer_command
-from harness.execution.router import WorkerCallError, WorkerDisconnected, WorkerManager, WorkerUnavailable
+from harness.core.compaction import (
+    compact_context, compaction_requested, is_compact_command, latest_compaction, run_compact_command,
+)
+from harness.core.context import DEFAULT_BASH_TIMEOUT, build_messages, build_tools, image_input_unavailable
+from harness.core.environment import execution_context
+from harness.core.llm import (
+    LLM, ContextOverflowError, ModelError, ModelRetries, OpenAICompatible, TransientModelError, UnsupportedImageInput,
+    llm_for_provider,
+)
+from harness.core.multimodal import artifact_block, has_visual_result, persist_content
+from harness.execution.computer_cli import BROWSER_HELP, COMPUTER_HELP, parse_computer_command
+from harness.execution.protocol import MAX_BASH_TIMEOUT
+from harness.execution.router import (
+    WorkerCallError, WorkerConnection, WorkerDisconnected, WorkerManager, WorkerUnavailable, desktop_workspace_id,
+)
 from harness.memory.commands import is_memory_command, run_memory_command
+from harness.memory.history import references_history
 from harness.memory.working import working_checkpoint
 from harness.storage.sqlite import RunStore
 from workers.common.actions import GUI_ACTIONS, SCROLL_DIRECTIONS, point_fields, scroll_deltas, text_field
@@ -24,6 +35,8 @@ logger = logging.getLogger(__name__)
 COMPUTER_ACTIONS = {*GUI_ACTIONS, "observe", "navigate", "press", "download", "upload", "screen_info"}
 COMPUTER_TEXT_FIELDS = {"action", "target", "direction", "url", "selector", "text", "key", "path"}
 COMPUTER_INTEGER_FIELDS = {"x", "y", "end_x", "end_y", "amount", "dx", "dy"}
+GUI_TOOLS = {"browser_use", "computer_use"}
+TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 ASSISTANT_DELTA_INTERVAL = 0.15
 
 
@@ -67,6 +80,9 @@ class Agent:
                                                           "capabilities": worker.capabilities}))
 
         try:
+            if run["route_by_tool"]:
+                await self._loop(run, {}, routed_workers={})
+                return
             if worker_id:
                 worker = await self.workers.resume(worker_id, run_id, run["workspace_id"])
             elif run["worker_target"]:
@@ -79,8 +95,9 @@ class Agent:
                 )
             await self._loop(self.store.get(run_id), worker.capabilities,
                              getattr(worker, "skill_profiles", ()), getattr(worker, "skill_directory", ""))
-        except (WorkerUnavailable, WorkerDisconnected) as error:
-            worker_id = worker_id or getattr(error, "worker_id", None)
+        except WorkerUnavailable as error:
+            if not run["route_by_tool"]:
+                worker_id = worker_id or getattr(error, "worker_id", None)
             self.store.transition(run_id, {"running"}, "paused", worker_id=worker_id, error=str(error))
         except asyncio.CancelledError:
             if self.store.get(run_id)["status"] == "running":
@@ -93,13 +110,61 @@ class Agent:
             if self.store.get(run_id)["status"] == "running":
                 self.store.transition(run_id, {"running"}, "failed", error="Unexpected server error. Check server logs.")
         finally:
-            if worker_id and self.store.get(run_id)["status"] in {"completed", "failed", "cancelled"}:
-                try:
-                    await self.workers.release(worker_id, run_id)
-                except (WorkerDisconnected, WorkerCallError, WorkerUnavailable):
-                    logger.info("Worker cleanup deferred for run %s", run_id)
+            if self.store.get(run_id)["status"] in TERMINAL_STATUSES:
+                await self.release(run_id)
 
-    async def _loop(self, run: dict, capabilities: dict, skill_profiles=(), skill_directory=""):
+    async def browser_frame(self, run: dict) -> bytes | None:
+        frame = getattr(self.workers, "browser_frame", None)
+        if frame is None or not run["worker_id"]:
+            return None
+        try:
+            return await frame(run["worker_id"], run["id"])
+        except (WorkerUnavailable, WorkerCallError):
+            return None
+
+    async def release(self, run_id: str) -> None:
+        run = self.store.get(run_id)
+        try:
+            if not self.store.browser_frame_path(run_id).is_file() and (frame := await self.browser_frame(run)):
+                await asyncio.to_thread(self.store.save_browser_frame, run_id, frame)
+        except OSError:
+            logger.warning("Could not save the final browser frame for run %s", run_id, exc_info=True)
+        finally:
+            for worker_id in (run["desktop_worker_id"], run["worker_id"]):
+                if worker_id:
+                    try:
+                        await self.workers.release(worker_id, run_id)
+                    except (WorkerUnavailable, WorkerCallError):
+                        logger.info("Worker cleanup deferred for run %s", run_id)
+
+    async def _routed_worker(self, run_id: str, target: str, enabled: dict) -> WorkerConnection:
+        run = self.store.get(run_id)
+        binding = "desktop_worker_id" if target == "desktop" else "worker_id"
+        workspace_id = run["workspace_id"]
+        if target == "desktop":
+            workspace_id = desktop_workspace_id(workspace_id)
+
+        def bind(worker):
+            kind = "desktop_bound" if target == "desktop" else "worker_bound"
+            self.store.transition(run_id, {"running"}, "running", **{binding: worker.worker_id},
+                                  event=(kind, {"worker_id": worker.worker_id, "capabilities": worker.capabilities}))
+
+        if worker_id := run[binding]:
+            worker = await self.workers.resume(worker_id, run_id, workspace_id)
+        else:
+            worker = await self.workers.acquire_target(target, run_id, workspace_id, on_reserved=bind)
+        self._check_capabilities(worker.capabilities, enabled)
+        if target == "browser" and not any(
+            event["type"] == "uploads_staged" for event in self.store.events(run_id, include_deltas=False)
+        ):
+            uploads = self._uploads(run_id)
+            if uploads:
+                await self._stage_uploads(run_id, worker.worker_id, worker.capabilities, uploads)
+                self.store.event(run_id, "uploads_staged", {})
+        return worker
+
+    async def _loop(self, run: dict, capabilities: dict, skill_profiles=(), skill_directory="", *,
+                    routed_workers: dict[str, WorkerConnection] | None = None):
         run_id = run["id"]
         llm = llm_for_provider(self.llm, run["model_provider_id"], session_id=run["session_id"], model_id=run["model_id"])
         snapshots = [event["data"] for event in self.store.events(run_id, include_deltas=False)
@@ -108,12 +173,23 @@ class Agent:
                                                   else {"view": True, "register": True, "computer_use": True})
         if not snapshots:
             self.store.event(run_id, "capability_snapshot", enabled)
-        if not all(enabled.values()) and capabilities.get("cli_capability_toggles") is not True:
-            raise WorkerCallError("This Worker cannot enforce CLI capability settings. Update the Worker and retry.")
+        if routed_workers is None:
+            self._check_capabilities(capabilities, enabled)
         directory = self.store.directory / "artifacts" / run_id
         previous = self.store.previous(run["session_id"], run_id)
+        previous_size = len(json.dumps(previous, ensure_ascii=False))
+        history_input = run["task"]
+        if self.memory_store:
+            with self.store.connect() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_inputs'").fetchone():
+                    row = db.execute("SELECT user_input FROM memory_inputs WHERE run_id=?", (run_id,)).fetchone()
+                    if row:
+                        history_input = row["user_input"]
+        history_requested = references_history(history_input)
         memory_ids = None
-        await self._prepare_uploads(run, capabilities)
+        history_ids = None
+        overflow_retries = 0
+        await self._prepare_uploads(run, capabilities, stage=routed_workers is None)
         while True:
             events = self.store.events(run_id, include_deltas=False)
             turns = [event["data"] for event in events if event["type"] == "assistant"]
@@ -126,15 +202,19 @@ class Agent:
                                                               and self.memory_config.values["automatic"]),
                                           skill_review="auto")
                     return
-                if not await self._deliver(run, capabilities, latest["calls"], events, enabled):
+                if not await self._deliver(run, capabilities, latest["calls"], events, enabled,
+                                           routed_workers=routed_workers):
                     return
                 events = self.store.events(run_id, include_deltas=False)
             if len(turns) >= self.settings.max_steps:
                 raise ModelError("Maximum number of model steps reached.")
-            memories = []
-            checkpoint = None
+            checkpoint = await working_checkpoint(run, events, self.settings.context_chars, llm, self.store)
+            compaction = latest_compaction(events)
+            if compaction_requested(events) or (compaction is None and previous_size > self.settings.context_chars):
+                reason = "requested" if compaction_requested(events) else "budget"
+                compaction = await compact_context(run, events, previous, llm, self.store, reason=reason)
+            memories, history_matches = [], []
             if self.memory_store and self.memory_config and self.memory_config.values["enabled"]:
-                checkpoint = await working_checkpoint(run, events, self.settings.context_chars, llm, self.store)
                 personal = self.memory_config.values["personal"]
                 if memory_ids is None:
                     snapshot = next((event["data"] for event in events if event["type"] == "memory_snapshot"), None)
@@ -158,22 +238,76 @@ class Agent:
                         break
                     memories.append({"id": item["id"], "memory_key": item["memory_key"],
                                      "content": item["content"][:remaining]})
+                if history_requested:
+                    query = (history_input if len(history_input) <= 500
+                             else history_input[:249] + " " + history_input[-250:])
+                    if history_ids is None:
+                        snapshot = next((event["data"] for event in events if event["type"] == "history_snapshot"), None)
+                        if snapshot is None:
+                            matches = await asyncio.to_thread(
+                                self.memory_store.history.search, run["session_id"], query,
+                                limit=3, include_global=personal, current_run_id=run_id)
+                            snapshot = {"ids": [item["run_id"] for item in matches]}
+                            self.store.event(run_id, "history_snapshot", snapshot)
+                        history_ids = snapshot["ids"]
+                    for identifier in history_ids:
+                        try:
+                            item = await asyncio.to_thread(
+                                self.memory_store.history.get, run["session_id"], identifier, query=query,
+                                include_global=personal, current_run_id=run_id)
+                        except ValueError:
+                            continue
+                        history_matches.append({**item, "task": item["task"][:500], "output": item["output"][:500],
+                                                "excerpts": item["excerpts"][:2]})
+            workspace_worker = routed_workers.get("browser") if routed_workers is not None else None
+            worker_id = workspace_worker.worker_id if workspace_worker else None
+            if routed_workers is None:
+                worker_id = run["worker_id"]
             refresh = getattr(self.workers, "refresh_run_metadata", None)
-            if refresh:
-                worker = await refresh(run["worker_id"], run_id)
+            if refresh and worker_id:
+                worker = await refresh(worker_id, run_id)
                 skill_profiles = worker.skill_profiles
                 skill_directory = worker.skill_directory
+                capabilities = worker.capabilities
+            environment = None
+            list_workers = getattr(self.workers, "list_workers", None)
+            if routed_workers is not None and callable(list_workers):
+                environment = execution_context(list_workers(), run, routed_workers,
+                                                computer_use=enabled.get("computer_use", False))
             messages = build_messages(run, capabilities, skill_profiles, previous, events, directory,
                                       self.settings.context_chars,
                                       file_path=lambda identifier: self.store.run_file(run_id, identifier)[1],
-                                      cli_capabilities=enabled, memories=memories,
+                                      cli_capabilities=enabled, memories=memories, history_matches=history_matches,
                                       memory_enabled=bool(self.memory_config and self.memory_config.values["enabled"]),
-                                      working_checkpoint=checkpoint, skill_directory=skill_directory)
-            await self._complete_turn(run_id, messages, enabled, llm=llm)
+                                      memory_personal=bool(self.memory_config and self.memory_config.values["personal"]),
+                                      history_requested=history_requested,
+                                      working_checkpoint=checkpoint, skill_directory=skill_directory,
+                                      compaction=compaction, execution_context=environment)
+            try:
+                await self._complete_turn(run_id, messages, enabled, llm=llm)
+            except ContextOverflowError:
+                overflow_retries += 1
+                if overflow_retries > 2:
+                    raise
+                await compact_context(run, events, previous, llm, self.store,
+                                      reason="context_overflow", truncate=overflow_retries >= 2)
+            except UnsupportedImageInput:
+                if image_input_unavailable(events):
+                    raise
+                results = {event["data"]["call_id"]: event["data"]["result"] for event in events
+                           if event["type"] == "tool_result"}
+                calls = turns[-1]["calls"] if turns else []
+                rejected_calls = [call["call_id"] for call in calls
+                                  if has_visual_result(results.get(call["call_id"], {}))]
+                self.store.event(run_id, "model_compatibility", {
+                    "image_input": "unsupported", "call_ids": rejected_calls,
+                })
 
     async def _complete_turn(self, run_id: str, messages: list[dict], cli_capabilities: dict | None = None, *,
                              llm: LLM | None = None):
-        tools = build_tools(cli_capabilities)
+        events = self.store.events(run_id, include_deltas=False)
+        tools = build_tools(cli_capabilities, image_input_supported=not image_input_unavailable(events),
+                            max_tool_seconds=self.settings.max_tool_seconds if self.settings else MAX_BASH_TIMEOUT)
         llm = self.llm if llm is None else llm
         stream_complete = getattr(llm, "stream_complete", None)
         retries = ModelRetries()
@@ -206,7 +340,8 @@ class Agent:
 
             try:
                 if isinstance(llm, OpenAICompatible):
-                    reply = await llm.stream_complete(messages, tools, on_delta=on_delta, retries=retries)
+                    reply = await llm.stream_complete(messages, tools, on_delta=on_delta, retries=retries,
+                                                      include_model_info=True)
                 elif stream_complete is not None:
                     reply = await stream_complete(messages, tools, on_delta=on_delta)
                 else:
@@ -231,21 +366,34 @@ class Agent:
         self.store.event(run_id, "assistant", {**generation, "message": message, "calls": calls,
                                                "usage": reply.get("_usage")})
 
-    async def _prepare_uploads(self, run: dict, capabilities: dict):
+    @staticmethod
+    def _check_capabilities(capabilities: dict, enabled: dict | None) -> None:
+        if enabled and not all(enabled.values()) and capabilities.get("cli_capability_toggles") is not True:
+            raise WorkerCallError("This Worker cannot enforce CLI capability settings. Update the Worker and retry.")
+
+    def _uploads(self, run_id: str) -> list[dict]:
+        return [file for file in self.store.files(run_id) if file["source"] == "upload"]
+
+    async def _stage_uploads(self, run_id: str, worker_id: str, capabilities: dict, uploads: list[dict]):
+        if capabilities.get("artifact_workspace") is not True:
+            raise WorkerCallError("This Worker cannot accept attachments. Update the Worker and retry in a new run.")
+        for upload in uploads:
+            path = self.store.run_file(run_id, upload["id"])[1]
+            await self.workers.stage_artifact(worker_id, run_id, upload["path"], await asyncio.to_thread(path.read_bytes))
+
+    async def _prepare_uploads(self, run: dict, capabilities: dict, *, stage: bool = True):
         run_id = run["id"]
-        uploads = [file for file in self.store.files(run_id) if file["source"] == "upload"]
+        uploads = self._uploads(run_id)
         if not uploads or any(event["type"] == "uploads_ready"
                               for event in self.store.events(run_id, include_deltas=False)):
             return
-        if capabilities.get("artifact_workspace") is not True:
-            raise WorkerCallError("This Worker cannot accept attachments. Update the Worker and retry in a new run.")
+        if stage:
+            await self._stage_uploads(run_id, run["worker_id"], capabilities, uploads)
         content = []
         remaining_images = MAX_PREVIEWS
         remaining_text = min(24_000, self.settings.context_chars // 2)
         for upload in uploads:
             path = self.store.run_file(run_id, upload["id"])[1]
-            await self.workers.stage_artifact(run["worker_id"], run_id, upload["path"],
-                                              await asyncio.to_thread(path.read_bytes))
             content.append(artifact_block(upload, "artifact"))
             try:
                 blocks = await asyncio.to_thread(preview, path, filename=upload["name"], automatic=True,
@@ -304,8 +452,9 @@ class Agent:
         return message, calls
 
     async def _deliver(self, run: dict, capabilities: dict, calls: list[dict], events: list[dict],
-                       cli_capabilities: dict | None = None) -> bool:
-        run_id, worker_id = run["id"], run["worker_id"]
+                       cli_capabilities: dict | None = None, *,
+                       routed_workers: dict[str, WorkerConnection] | None = None) -> bool:
+        run_id = run["id"]
         outcomes = {event["data"]["call_id"] for event in events if event["type"] == "tool_result"}
         started = {event["data"]["call_id"]: event["data"] for event in events if event["type"] == "tool_call"}
         approvals = {event["data"]["call_id"]: event["data"]["approved"]
@@ -321,23 +470,43 @@ class Agent:
                 continue
             previous_request = requests.get(call_id)
             try:
-                event = self._dispatch_event(call, previous_request, capabilities, cli_capabilities)
+                event = self._dispatch_event(call, previous_request, capabilities, cli_capabilities,
+                                             route_by_tool=routed_workers is not None)
             except ValueError as error:
                 self._result(run_id, call, {"error": str(error)})
                 continue
             tool, args = event["tool"], event["arguments"]
             if event.get("memory_command"):
                 self.store.event(run_id, "tool_call", event)
-                result = run_memory_command(args["command"], self.memory_store, self.memory_config, run)
+                result = await asyncio.to_thread(run_memory_command, args["command"], self.memory_store,
+                                                 self.memory_config, run)
+                self._result(run_id, call, result, tool=tool)
+                continue
+            if event.get("compact_command"):
+                self.store.event(run_id, "tool_call", event)
+                result = run_compact_command(args["command"], run, self.store)
                 self._result(run_id, call, result, tool=tool)
                 continue
             if approvals.get(call_id) is False:
                 self._result(run_id, call, {"error": "The operator declined this action."}, tool=tool)
                 continue
+            worker_id, worker_capabilities = run["worker_id"], capabilities
+            if routed_workers is not None and not event.get("help"):
+                target = args["target"] if tool in GUI_TOOLS else "browser"
+                if target not in routed_workers:
+                    routed_workers[target] = await self._routed_worker(run_id, target, cli_capabilities)
+                worker = routed_workers[target]
+                worker_id, worker_capabilities = worker.worker_id, worker.capabilities
+                if tool in GUI_TOOLS:
+                    try:
+                        args = event["arguments"] = self._route_computer(args, worker_capabilities)
+                    except ValueError as error:
+                        self._result(run_id, call, {"error": str(error)}, tool=tool)
+                        continue
             if call_id not in approvals:
                 approval_mode = self.store.get(run_id)["approval_mode"]
                 decision = decide_approval(
-                    approval_mode, tool, args, capabilities,
+                    approval_mode, tool, args, worker_capabilities,
                     trust_cloud_bash=self.settings.trust_cloud_bash,
                 )
                 if event.get("help") and approval_mode != "manual":
@@ -357,7 +526,8 @@ class Agent:
             self.store.event(run_id, "tool_call", event)
             try:
                 if event.get("help"):
-                    result = {"exit_code": 0, "stdout": COMPUTER_HELP, "stderr": ""}
+                    help_text = BROWSER_HELP if event["help"] == "browser" else COMPUTER_HELP
+                    result = {"exit_code": 0, "stdout": help_text, "stderr": ""}
                 elif tool == "bash":
                     if cli_capabilities and not all(cli_capabilities.values()):
                         result = await self.workers.bash(worker_id, run_id, call_id, args["command"], args["timeout"],
@@ -365,7 +535,7 @@ class Agent:
                     else:
                         result = await self.workers.bash(worker_id, run_id, call_id, args["command"], args["timeout"])
                 elif event.get("entrypoint") == "bash":
-                    result = await self._computer_cli(worker_id, run_id, event, capabilities)
+                    result = await self._computer_cli(worker_id, run_id, event, worker_capabilities)
                 else:
                     result = await self.workers.computer(worker_id, run_id, call_id, args)
             except WorkerDisconnected:
@@ -377,11 +547,11 @@ class Agent:
         return True
 
     def _dispatch_event(self, call: dict, previous_request: dict | None, capabilities: dict,
-                        cli_capabilities: dict | None = None) -> dict:
+                        cli_capabilities: dict | None = None, *, route_by_tool: bool = False) -> dict:
         if call.get("unsupported"):
             raise ValueError("Unknown tool. Use bash.")
         if cli_capabilities is not None and not cli_capabilities.get("computer_use"):
-            if call["name"] == "computer_use" or (previous_request and previous_request.get("tool") == "computer_use"):
+            if call["name"] in GUI_TOOLS or (previous_request and previous_request.get("tool") in GUI_TOOLS):
                 raise ValueError("This capability is disabled for this run.")
         if previous_request:
             # Resume with the exact target, arguments, and timeout shown for approval.
@@ -395,19 +565,29 @@ class Agent:
         if is_memory_command(args["command"]):
             event["memory_command"] = True
             return event
+        if is_compact_command(args["command"]):
+            event["compact_command"] = True
+            return event
         command = parse_computer_command(args["command"])
         if command is None:
             return event
         if cli_capabilities is not None and not cli_capabilities.get("computer_use"):
             raise ValueError("This capability is disabled for this run.")
         if command.action is None:
-            return {**event, "help": True}
-        action = self._route_computer(self._validate_computer(command.action), capabilities)
+            return {**event, "help": command.entrypoint}
+        action = self._validate_computer(command.action)
+        tool = "browser_use" if command.entrypoint == "browser" else "computer_use"
+        if route_by_tool:
+            action.setdefault("target", "desktop")
+            if action["target"] == "browser":
+                tool = "browser_use"
+        else:
+            action = self._route_computer(action, capabilities)
         if command.observe:
             action["observe"] = True
         if command.output is not None:
             action["output"] = command.output
-        return {**event, "tool": "computer_use", "entrypoint": "bash", "arguments": action,
+        return {**event, "tool": tool, "entrypoint": "bash", "arguments": action,
                 "command": args["command"], "timeout": args["timeout"]}
 
     async def _computer_cli(self, worker_id: str, run_id: str, event: dict, capabilities: dict) -> dict:
@@ -434,11 +614,12 @@ class Agent:
             raise ValueError("Tool arguments must be a JSON object.")
         if call["name"] == "bash":
             command = args.get("command")
-            timeout = args.get("timeout", min(DEFAULT_BASH_TIMEOUT, self.settings.max_tool_seconds))
+            timeout_limit = min(self.settings.max_tool_seconds, MAX_BASH_TIMEOUT)
+            timeout = args.get("timeout", min(DEFAULT_BASH_TIMEOUT, timeout_limit))
             if set(args) - {"command", "timeout"} or not isinstance(command, str) or not command.strip():
                 raise ValueError("bash requires a nonempty command string and optional timeout.")
-            if type(timeout) is not int or not 1 <= timeout <= self.settings.max_tool_seconds:
-                raise ValueError(f"bash timeout must be 1–{self.settings.max_tool_seconds} seconds.")
+            if type(timeout) is not int or not 1 <= timeout <= timeout_limit:
+                raise ValueError(f"bash timeout must be 1–{timeout_limit} seconds.")
             return {"command": command, "timeout": timeout}
         if call["name"] != "computer_use":
             raise ValueError("Unknown tool.")

@@ -25,6 +25,14 @@ class TransientModelError(ModelError):
     """A model response was interrupted and may be retried safely."""
 
 
+class UnsupportedImageInput(ModelError):
+    """The provider explicitly rejected image input for this model."""
+
+
+class ContextOverflowError(ModelError):
+    """The provider rejected the prompt as longer than the model's context window."""
+
+
 @dataclass
 class ModelRetries:
     used: int = 0
@@ -69,6 +77,53 @@ def _requires_reasoning_none(error: object) -> bool:
         r".*?\bset\s+reasoning_effort\s+to\s+['\"]?none\b['\"]?",
         message, re.IGNORECASE | re.DOTALL,
     ))
+
+
+def _rejects_image_input(error: object) -> bool:
+    message = error.get("message") if isinstance(error, dict) else error
+    if not isinstance(message, str):
+        return False
+    image = (r"(?:images?(?!(?:\s+inputs?)?\s+(?:format|size|resolution|type|url)s?\b)(?:\s+inputs?)?"
+             r"|image_url|vision|visual\s+inputs?|multi[- ]?modal(?:\s+inputs?)?)")
+    return any(re.search(pattern, message, re.IGNORECASE) for pattern in (
+        r"\bnot\s+an?\s+multi[- ]?modal\s+model\b",
+        r"\btext[- ]only\s+model\b",
+        r"\bmodel\b.{0,80}\b(?:only\s+supports?|supports?\s+only)\s+text(?:ual)?(?:\s+inputs?)?\b",
+        r"\bonly\s+text(?:ual)?(?:\s+inputs?)?\s+(?:is|are)\s+supported\b",
+        r"\b(?:does\s+not|doesn't|cannot|can't|not)\s+support\s+" + image
+        + r"\b(?!\s+(?:format|size|resolution|type|url)s?\b)",
+        r"\b" + image + r"\s+(?:is|are)\s+not\s+supported\b",
+        r"(?:不支持|无法处理|不能处理)\s*(?:图片|图像|视觉|多模态)"
+        r"(?!(?:输入|内容)?(?:格式|大小|尺寸|分辨率|类型))(?:输入|内容)?",
+    ))
+
+
+def _exceeds_context(error: object) -> bool:
+    """Recognize a provider's explicit report that the prompt exceeds the context window."""
+    code = error.get("code") if isinstance(error, dict) else None
+    if isinstance(code, str) and re.search(
+            r"(?:context[_ ]?(?:length|window)|input[_ ]length)[_ ]?exceeded", code, re.IGNORECASE):
+        return True
+    message = error.get("message") if isinstance(error, dict) else error
+    if not isinstance(message, str):
+        return False
+    return any(re.search(pattern, message, re.IGNORECASE) for pattern in (
+        r"\bmaximum context length\b",
+        r"\bcontext[_ ](?:length|window|size)\b.{0,60}\b(?:exceed\w*|too\s+(?:long|large|big)|limit)\b",
+        r"\b(?:exceed\w*|surpass\w*)\b.{0,60}\bcontext\s+(?:length|window|size)\b",
+        r"\bprompt is too long\b",
+        r"\b(?:input|prompt|request|messages?)\b.{0,80}\btoo\s+(?:long|large)\b",
+        r"\breduce the length of the (?:input|prompt|messages?)\b",
+        r"\b(?:input|prompt)\b.{0,40}\btokens?\b.{0,60}\bexceed\w*\b",
+        r"(?:超出|超过).{0,16}(?:上下文|最大长度|token\s*(?:上限|限制))",
+        r"上下文(?:长度|窗口).{0,16}(?:超出|超过|限制|上限)",
+    ))
+
+
+def _contains_image_input(messages: list[dict]) -> bool:
+    return any(isinstance(content := message.get("content"), list) and any(
+        isinstance(block, dict) and block.get("type") == "image_url" for block in content
+    ) for message in messages)
 
 
 def _check_finish(reason: object) -> None:
@@ -227,6 +282,8 @@ async def _sse_events(response: httpx.Response) -> AsyncIterator[tuple[str, str]
 def _provider_failure(prefix: str, error: object) -> ModelError:
     detail = _error_detail(error)
     code = error.get("code") if isinstance(error, dict) else None
+    if _exceeds_context(error):
+        return ContextOverflowError(prefix + detail)
     if any(re.search(r"malformed[ _-]+tool[ _-]+call", value, re.I)
            for value in (detail, str(code))):
         return TransientModelError(prefix + detail)
@@ -298,12 +355,17 @@ class OpenAICompatible:
             await retries.backoff()
 
     async def stream_complete(self, messages: list[dict], tools: list[dict], *,
-                              on_delta: DeltaHandler | None = None, retries: ModelRetries | None = None) -> dict:
+                              on_delta: DeltaHandler | None = None, retries: ModelRetries | None = None,
+                              include_model_info: bool = False) -> dict:
         pinned = self.config.provider(self.provider_id) if self.provider_id is not None else None
         config = pinned if pinned is not None else self.config.values
         if not config["model"]:
             raise ModelError("Set HARNESS_MODEL to configure the model.")
         model = self.model_id if pinned is not None and self.model_id in pinned.get("models", []) else config["model"]
+        if include_model_info and messages and messages[0].get("role") == "system":
+            identity = json.dumps({"provider": config.get("name") or "Unknown", "model": model}, ensure_ascii=False)
+            messages = [{**messages[0], "content": "Current configured model: " + identity + "\n\n" + messages[0]["content"]},
+                        *messages[1:]]
         payload = {"model": model, "messages": messages, "stream": True,
                    "stream_options": {"include_usage": True}}
         retries = ModelRetries() if retries is None else retries
@@ -334,6 +396,8 @@ class OpenAICompatible:
                                 body = json.loads(error_payload)
                                 if isinstance(body, dict):
                                     provider_error = body.get("error")
+                                    if provider_error is None:
+                                        provider_error = body if "message" in body else body.get("detail")
                                     detail = _error_detail(provider_error)
                             except (ValueError, httpx.RequestError):
                                 pass
@@ -343,14 +407,25 @@ class OpenAICompatible:
                                 retries.reasoning_none = True
                                 payload["reasoning_effort"] = "none"
                                 continue
+                            if (status in {400, 422} and _contains_image_input(messages)
+                                    and _rejects_image_input(provider_error)):
+                                raise UnsupportedImageInput(f"Model service returned HTTP {status}.{detail}")
+                            if status in {400, 413} and _exceeds_context(provider_error):
+                                raise ContextOverflowError(f"Model service returned HTTP {status}.{detail}")
                             if status in {408, 429} or 500 <= status < 600:
                                 raise TransientModelError(f"Model service returned HTTP {status}.{detail}")
                             raise ModelError(f"Model service returned HTTP {status}.{detail}")
                         content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
-                        if content_type == "text/event-stream":
-                            result = await _sse_reply(response, on_delta)
-                        else:
-                            result = await _json_reply(response, on_delta)
+                        try:
+                            if content_type == "text/event-stream":
+                                result = await _sse_reply(response, on_delta)
+                            else:
+                                result = await _json_reply(response, on_delta)
+                        except ModelError as error:
+                            if (type(error) is ModelError and _contains_image_input(messages)
+                                    and _rejects_image_input(str(error))):
+                                raise UnsupportedImageInput(str(error)) from error
+                            raise
                         if retries.reasoning_none:
                             result["_compatibility"] = {"reasoning_effort": "none"}
                         return result

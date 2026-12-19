@@ -38,6 +38,7 @@ services:
       no_proxy: "server,localhost,127.0.0.1,${NO_PROXY:-}"
     volumes:
       - skills:/skills
+      - cloud-workspaces:/workspaces
     read_only: true
     tmpfs:
       - /tmp:mode=1777
@@ -52,12 +53,18 @@ services:
 
   cloud-worker-2:
     <<: *cloud-worker
+    volumes:
+      - skills:/skills
+      - cloud-2-workspaces:/workspaces
     environment:
       <<: *cloud-worker-environment
       MINI_WORKER_ID: cloud-2
 
   cloud-worker-3:
     <<: *cloud-worker
+    volumes:
+      - skills:/skills
+      - cloud-3-workspaces:/workspaces
     environment:
       <<: *cloud-worker-environment
       MINI_WORKER_ID: cloud-3
@@ -65,3 +72,6 @@ services:
 volumes:
   data:
   skills:
+  cloud-workspaces:
+  cloud-2-workspaces:
+  cloud-3-workspaces:

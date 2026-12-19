@@ -4,6 +4,7 @@ import re
 from hashlib import sha256
 from uuid import uuid4
 
+from harness.memory.history import HistorySearch
 from harness.memory.redaction import _safe_text
 from harness.storage.sqlite import Conflict, NotFound, now
 
@@ -27,6 +28,7 @@ class MemoryStore:
 
     def __init__(self, runs):
         self.runs = runs
+        self.history = HistorySearch(runs)
         with runs.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS memories (
