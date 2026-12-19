@@ -44,7 +44,7 @@ py -3 -m venv "$env:USERPROFILE\.mini-harness\venv"
 
 ## 浏览器依赖
 
-本地启动器优先使用它检测到的 Chrome 安装，也可通过 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定浏览器。未安装 Chrome 时，可安装 Playwright 提供的 Chromium。让安装命令与启动器使用同一个浏览器缓存目录。
+本地启动器默认使用 Playwright 提供的独立 Chromium。首次使用前运行以下命令安装浏览器，并让安装命令与启动器使用同一个浏览器缓存目录。也可通过 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定其他浏览器。
 
 ```bash
 export PLAYWRIGHT_BROWSERS_PATH="$HOME/.mini-harness/cache/playwright"
@@ -93,4 +93,4 @@ API 默认只监听宿主机的 `127.0.0.1:8000`。可在 `compose.env` 中设�
 
 ## 更新与重启
 
-更新代码后需重启服务和 Worker 才会加载新版本。先处理正在运行、等待审批或暂停的任务，因为重启 Worker 会清理其运行工作区。
+更新代码后需重启服务和 Worker 才会加载新版本。先处理正在运行、等待审批或暂停的任务，因为重启 Worker 会中断正在执行的操作，原 Run 可能无法恢复；会话工作区文件会保留。服务端与 Worker 均需更新以支持会话工作区。

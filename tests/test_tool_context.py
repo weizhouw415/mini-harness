@@ -11,6 +11,7 @@ class ToolContextTest(unittest.TestCase):
         bash = schemas["bash"]
         self.assertEqual(bash["required"], ["command"])
         self.assertEqual(bash["properties"]["timeout"]["default"], 120)
+        self.assertEqual(bash["properties"]["timeout"]["maximum"], 3600)
         self.assertFalse(bash["additionalProperties"])
         self.assertIn("harness computer", TOOLS[0]["function"]["description"])
 

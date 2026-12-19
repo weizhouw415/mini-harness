@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 from urllib.parse import quote
 
 import httpx
@@ -20,19 +21,37 @@ def main():
     run = commands.add_parser("run")
     run.add_argument("task")
     run.add_argument("--session")
-    run.add_argument("--worker")
+    run.add_argument("--worker", help="Pin the run to a specific Worker")
     run.add_argument("--approval-mode", choices=("auto", "manual", "allow"), default="auto",
                      help="Tool approval policy (default: auto)")
     run.add_argument("--wait", action="store_true")
     local = commands.add_parser("local", help="Start the local server and workers")
-    local.add_argument("--headless", action="store_true", help="Start only the cloud browser worker")
+    local.add_argument("--headless", action="store_true", help="Start the browser Workers without desktop control")
     commands.add_parser("workers")
+    browser = commands.add_parser("browser", help="Save a frame from a run's built-in browser")
+    browser.add_argument("run_id")
+    browser.add_argument("--output", type=Path, required=True, help="Destination JPEG file")
     memory = commands.add_parser("memory", help="Manage saved memories")
     memory.add_argument("--session", required=True, help="Session that owns the memory")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
     memory_commands.add_parser("profile")
     search = memory_commands.add_parser("search")
     search.add_argument("query", nargs="?", default="")
+    history = memory_commands.add_parser("history", help="Search retained run history")
+    history_commands = history.add_subparsers(dest="history_command", required=True)
+    history_commands.add_parser("recent")
+    history_commands.add_parser("search").add_argument("query")
+    history_get = history_commands.add_parser("get")
+    history_get.add_argument("run_id")
+    history_get.add_argument("query", nargs="?", default="")
+    history_event = history_commands.add_parser("event")
+    history_event.add_argument("run_id")
+    history_event.add_argument("seq", type=int)
+    history_event.add_argument("offset", nargs="?", type=int, default=0)
+    history_field = history_commands.add_parser("field")
+    history_field.add_argument("run_id")
+    history_field.add_argument("field", choices=("task", "output"))
+    history_field.add_argument("offset", nargs="?", type=int, default=0)
     for action in ("get", "source", "forget"):
         memory_commands.add_parser(action).add_argument("id")
     remember = memory_commands.add_parser("remember")
@@ -43,6 +62,7 @@ def main():
     remember.add_argument("--expected-version", type=int)
     for verb in ("status", "trace", "resume", "cancel"):
         commands.add_parser(verb).add_argument("run_id")
+    commands.add_parser("compact", help="Summarize earlier context before the run's next model step").add_argument("run_id")
     approval = commands.add_parser("approve")
     approval.add_argument("run_id")
     approval.add_argument("call_id")
@@ -66,19 +86,22 @@ def main():
     if not token:
         parser.error("Set HARNESS_API_TOKEN.")
     with httpx.Client(timeout=180, base_url=args.url, headers={"Authorization": f"Bearer {token}"}) as client:
-        def send(method: str, path: str, **kwargs):
+        def request(method: str, path: str, **kwargs):
             response = client.request(method, path, **kwargs)
             if response.is_error:
                 print(response.text, file=sys.stderr)
                 raise SystemExit(1)
-            return response.json()
+            return response
+
+        def send(method: str, path: str, **kwargs):
+            return request(method, path, **kwargs).json()
 
         command = args.command
         try:
             if command == "run":
                 result = send("POST", "/v1/runs", json={
                     "task": args.task, "worker_id": args.worker, "session_id": args.session,
-                    "approval_mode": args.approval_mode,
+                    "approval_mode": args.approval_mode, "route_by_tool": args.worker is None,
                 })
                 if args.wait:
                     while result["status"] in {"queued", "running"}:
@@ -86,6 +109,17 @@ def main():
                         result = send("GET", f"/v1/runs/{result['id']}")
             elif command == "workers":
                 result = send("GET", "/v1/workers")
+            elif command == "browser":
+                response = request("GET", f"/v1/runs/{quote(args.run_id, safe='')}/browser")
+                if response.status_code == 204:
+                    print("No browser frame is available for this run.", file=sys.stderr)
+                    raise SystemExit(1)
+                try:
+                    args.output.write_bytes(response.content)
+                except OSError as error:
+                    print(f"Could not save the browser frame: {error}", file=sys.stderr)
+                    raise SystemExit(1) from error
+                result = {"path": str(args.output), "frame": response.headers.get("X-Browser-Frame")}
             elif command == "memory":
                 action = args.memory_command
                 params = {"session_id": args.session}
@@ -93,6 +127,22 @@ def main():
                     result = send("GET", "/v1/memory/profile", params=params)
                 elif action == "search":
                     result = send("GET", "/v1/memory", params={**params, "q": args.query})
+                elif action == "history":
+                    if args.history_command == "recent":
+                        result = send("GET", "/v1/memory/history/recent", params=params)
+                    elif args.history_command == "search":
+                        result = send("GET", "/v1/memory/history/search", params={**params, "q": args.query})
+                    else:
+                        path = "/v1/memory/history/" + quote(args.run_id, safe="")
+                        if args.history_command == "get":
+                            params["q"] = args.query
+                        elif args.history_command == "event":
+                            path += "/events/" + str(args.seq)
+                            params["offset"] = args.offset
+                        else:
+                            path += "/fields/" + args.field
+                            params["offset"] = args.offset
+                        result = send("GET", path, params=params)
                 elif action == "remember":
                     result = send("POST", "/v1/memory", json={
                         **params, "key": args.key, "content": args.value, "kind": args.kind,

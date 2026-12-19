@@ -7,6 +7,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from harness.execution.protocol import MAX_BASH_TIMEOUT
+
 
 def runtime_home() -> Path:
     return Path.home() / ".mini-harness"
@@ -27,7 +29,7 @@ class Settings:
     trust_cloud_bash: bool = False
     max_steps: int = 500
     context_chars: int = 48_000
-    max_tool_seconds: int = 120
+    max_tool_seconds: int = MAX_BASH_TIMEOUT
 
     @property
     def skills_dir(self) -> Path:
@@ -55,7 +57,7 @@ class Settings:
             trust_cloud_bash=os.environ.get("HARNESS_TRUST_CLOUD_BASH") == "1",
             max_steps=int(os.environ.get("HARNESS_MAX_STEPS", "500")),
             context_chars=int(os.environ.get("HARNESS_CONTEXT_CHARS", "48000")),
-            max_tool_seconds=int(os.environ.get("HARNESS_MAX_TOOL_SECONDS", "120")),
+            max_tool_seconds=int(os.environ.get("HARNESS_MAX_TOOL_SECONDS", str(MAX_BASH_TIMEOUT))),
         )
 
 

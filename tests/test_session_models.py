@@ -18,7 +18,7 @@ class SessionModelTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(data_dir=Path(directory))
             config = ModelConfig(settings)
-            config.create("provider", "first", "https://provider.example/v1", "secret", ["first", "second"])
+            config.create("provider", "first", "https://provider.example/v1", "private-key-123", ["first", "second"])
             provider = config.providers[0]
             store = RunStore(settings.data_dir)
             session = store.create_session("feishu")
@@ -38,6 +38,9 @@ class SessionModelTest(unittest.IsolatedAsyncioTestCase):
                 agent.schedule(run["id"])
                 await agent.tasks[run["id"]]
             self.assertEqual(requests[0]["model"], "second")
+            system = requests[0]["messages"][0]["content"]
+            self.assertIn('Current configured model: {"provider": "provider", "model": "second"}', system)
+            self.assertNotIn("private-key-123", system)
 
     async def test_run_retains_session_provider_while_other_runs_follow_global_default(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -59,17 +62,20 @@ class SessionModelTest(unittest.IsolatedAsyncioTestCase):
             requests = []
 
             def handle(request):
-                model = json.loads(request.content)["model"]
+                payload = json.loads(request.content)
+                model = payload["model"]
                 requests.append((str(request.url), request.headers["Authorization"], model,
-                                 request.headers.get("x-harness-session-id")))
+                                 request.headers.get("x-harness-session-id"), payload["messages"][0]["content"]))
                 return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": model}}]})
 
             async def execute(run, provider):
                 agent.schedule(run["id"])
                 await agent.tasks[run["id"]]
                 self.assertEqual(store.get(run["id"])["output"], provider["model"])
-                self.assertEqual(requests[-1], (provider["base_url"] + "/chat/completions",
-                                                "Bearer " + provider["api_key"], provider["model"], run["session_id"]))
+                self.assertEqual(requests[-1][:4], (provider["base_url"] + "/chat/completions",
+                                                    "Bearer " + provider["api_key"], provider["model"], run["session_id"]))
+                self.assertIn(json.dumps({"provider": provider["name"], "model": provider["model"]}), requests[-1][4])
+                self.assertNotIn(provider["api_key"], requests[-1][4])
 
             client = httpx.AsyncClient
             with patch("harness.core.llm.httpx.AsyncClient", side_effect=lambda **kwargs: client(

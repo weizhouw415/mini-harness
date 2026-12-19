@@ -1,12 +1,15 @@
-"""Authenticate outbound workers and route a run to a single execution environment."""
+"""Authenticate outbound workers and route requests to their reserved workspaces."""
 
 import asyncio
 import base64
+import re
 import secrets
 from collections.abc import Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from anyio import move_on_after
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .protocol import (
@@ -15,6 +18,8 @@ from .protocol import (
     IMAGE_TYPES,
     MAX_IMAGE_BYTES,
     MAX_ARTIFACT_FILE_BYTES,
+    MAX_BROWSER_VIEWERS,
+    MAX_STREAM_FRAME_CHARS,
     VERSION,
     authentication_proof,
     decode,
@@ -27,6 +32,10 @@ from .protocol import (
 
 
 WorkerTarget = Literal["auto", "browser", "desktop"]
+
+
+def desktop_workspace_id(workspace_id: str) -> str:
+    return f"{workspace_id}-desktop"
 
 
 class WorkerUnavailable(RuntimeError):
@@ -52,6 +61,7 @@ class WorkerConnection:
     websocket: WebSocket
     pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    browser_streams: dict[str, asyncio.Queue[str | None]] = field(default_factory=dict)
 
     skill_profiles: list[dict[str, str]] = field(default_factory=list)
     skill_directory: str = ""
@@ -91,6 +101,24 @@ class WorkerConnection:
         for future in self.pending.values():
             if not future.done():
                 future.set_exception(WorkerDisconnected(self.worker_id))
+        for stream_id in self.browser_streams:
+            self.browser_event({"stream_id": stream_id, "event": "browser.end"})
+
+    def browser_event(self, message: dict[str, Any]) -> None:
+        stream_id = message.get("stream_id")
+        if not is_identifier(stream_id):
+            raise ValueError("Invalid browser stream ID")
+        queue = self.browser_streams.get(stream_id)
+        if queue is None:
+            return
+        data = message.get("data") if message["event"] == "browser.frame" else None
+        if message["event"] == "browser.frame" and (
+            not isinstance(data, str) or len(data) > MAX_STREAM_FRAME_CHARS or not re.fullmatch(r"[A-Za-z0-9+/=]+", data)
+        ):
+            raise ValueError("Invalid browser stream frame")
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(data)
 
 
 @dataclass
@@ -119,6 +147,8 @@ class WorkerManager:
         *,
         heartbeat_timeout: float = 30,
         retain_run: Callable[[str, str, str], bool] | None = None,
+        workspace_worker: Callable[[str], str | None] | None = None,
+        bind_workspace_worker: Callable[[str, str], None] | None = None,
     ):
         if heartbeat_timeout < 1:
             raise ValueError("Worker heartbeat timeout must be at least one second")
@@ -133,6 +163,8 @@ class WorkerManager:
         self._secret = secret if isinstance(secret, str) else dict(secret)
         self._heartbeat_timeout = heartbeat_timeout
         self._retain_run = retain_run
+        self._workspace_worker = workspace_worker
+        self._bind_workspace_worker = bind_workspace_worker
         self._connecting: set[str] = set()
         self._workers: dict[str, WorkerConnection] = {}
         self._known_workers: dict[str, dict[str, Any]] = {}
@@ -167,6 +199,9 @@ class WorkerManager:
                 async with asyncio.timeout(self._heartbeat_timeout):
                     message = decode(await _receive(websocket))
                     if message == {"event": "heartbeat"}:
+                        continue
+                    if message.get("event") in ("browser.frame", "browser.end"):
+                        worker.browser_event(message)
                         continue
                     await self._receive_result(worker, message)
         except WebSocketDisconnect:
@@ -234,11 +269,10 @@ class WorkerManager:
             or active_run["workspace_id"] != reservation.workspace_id
         ):
             raise ValueError("Worker reports a conflicting active run")
-        if active_run is not None and any(
-            other_id != worker_id and active_run["run_id"] == item.run_id
-            for other_id, item in self._reservations.items()
+        if active_run is not None and self._workspace_reserved(
+            active_run["run_id"], active_run["workspace_id"], except_worker=worker_id,
         ):
-            raise ValueError("Worker reports a run reserved on another worker")
+            raise ValueError("Worker reports a workspace reserved on another worker")
         if active_run is not None:
             if reservation is None:
                 reservation = _Reservation(active_run["run_id"], active_run["workspace_id"])
@@ -315,13 +349,20 @@ class WorkerManager:
         on_reserved: Callable[[WorkerConnection], None] | None = None,
     ) -> WorkerConnection:
         self._validate_run(run_id, workspace_id)
-        if any(item.run_id == run_id for item in self._reservations.values()):
-            raise WorkerUnavailable(f"Run {run_id} is already reserved")
+        if self._workspace_reserved(run_id, workspace_id):
+            raise WorkerUnavailable(f"Workspace for run {run_id} is already reserved")
+        owner = self._workspace_worker(workspace_id) if self._workspace_worker else None
+        if owner and worker_id and worker_id != owner:
+            raise WorkerUnavailable(f"Workspace is on worker {owner}; the requested worker cannot access it")
+        if owner:
+            worker_id = owner
         if worker_id is None:
             worker_id = self._default_worker_id()
         worker = self._workers.get(worker_id)
         if worker is None:
             raise WorkerUnavailable(f"Worker {worker_id} is offline")
+        if self._workspace_worker and worker.capabilities.get("session_workspace") is not True:
+            raise WorkerUnavailable(f"Worker {worker_id} needs an update to support session workspaces")
         if worker_id in self._reservations:
             raise WorkerUnavailable(f"Worker {worker_id} is already running another task")
         self._reservations[worker_id] = _Reservation(run_id, workspace_id)
@@ -332,7 +373,9 @@ class WorkerManager:
                 self._reservations.pop(worker_id, None)
                 raise
         try:
-            await self._prepare(worker, "run.open", run_id, workspace_id)
+            await self._prepare(worker, "run.open", run_id, workspace_id, workspace_must_exist=bool(owner))
+            if self._bind_workspace_worker:
+                self._bind_workspace_worker(workspace_id, worker_id)
         except WorkerCallError:
             self._reservations.pop(worker_id, None)
             raise
@@ -346,6 +389,13 @@ class WorkerManager:
         *,
         on_reserved: Callable[[WorkerConnection], None],
     ) -> WorkerConnection:
+        owner = self._workspace_worker(workspace_id) if self._workspace_worker else None
+        if owner:
+            worker = self._workers.get(owner)
+            targets = ("desktop", "browser") if target == "auto" else (target,)
+            if worker and not any(self._matches_target(worker.capabilities, mode) for mode in targets):
+                raise WorkerUnavailable(f"Workspace is on worker {owner}, which does not match the requested target")
+            return await self.acquire(owner, run_id, workspace_id, on_reserved=on_reserved)
         targets = ("desktop", "browser") if target == "auto" else (target,)
         for mode in targets:
             worker_id = self._available_worker_id(mode)
@@ -366,7 +416,8 @@ class WorkerManager:
 
     def _available_worker_id(self, target: Literal["browser", "desktop"]) -> str | None:
         for worker_id, worker in sorted(self._workers.items()):
-            if worker_id not in self._reservations and self._matches_target(worker.capabilities, target):
+            if (worker_id not in self._reservations and self._matches_target(worker.capabilities, target)
+                    and (not self._workspace_worker or worker.capabilities.get("session_workspace") is True)):
                 return worker_id
         return None
 
@@ -389,11 +440,8 @@ class WorkerManager:
         worker = self._workers.get(worker_id)
         if worker is None:
             raise WorkerDisconnected(worker_id)
-        if any(
-            key != worker_id and item.run_id == run_id
-            for key, item in self._reservations.items()
-        ):
-            raise WorkerUnavailable(f"Run {run_id} is reserved on a different worker")
+        if self._workspace_reserved(run_id, workspace_id, except_worker=worker_id):
+            raise WorkerUnavailable(f"Workspace for run {run_id} is reserved on a different worker")
         reservation = self._reservations.get(worker_id)
         if reservation is None:
             reservation = _Reservation(run_id, workspace_id)
@@ -405,15 +453,17 @@ class WorkerManager:
         ):
             raise WorkerUnavailable(f"Worker {worker_id} is reserved for another task")
         await self._prepare(worker, "run.resume", run_id, workspace_id)
+        if self._bind_workspace_worker:
+            self._bind_workspace_worker(workspace_id, worker_id)
         return worker
 
     async def _prepare(
-        self, worker: WorkerConnection, method: str, run_id: str, workspace_id: str
+        self, worker: WorkerConnection, method: str, run_id: str, workspace_id: str, *, workspace_must_exist: bool = False
     ) -> None:
         metadata = await worker.request(
             secrets.token_hex(16),
             method,
-            {"run_id": run_id, "workspace_id": workspace_id},
+            {"run_id": run_id, "workspace_id": workspace_id, "workspace_must_exist": workspace_must_exist},
             60,
         )
         self._set_metadata(worker, metadata)
@@ -440,6 +490,12 @@ class WorkerManager:
     def _validate_run(run_id: str, workspace_id: str) -> None:
         if not is_identifier(run_id) or not is_identifier(workspace_id):
             raise ValueError("Invalid run or workspace ID")
+
+    def _workspace_reserved(self, run_id: str, workspace_id: str, *, except_worker: str | None = None) -> bool:
+        return any(
+            key != except_worker and item.workspace_id == workspace_id
+            for key, item in self._reservations.items()
+        )
 
     def _get_worker(self, worker_id: str, run_id: str) -> WorkerConnection:
         reservation = self._reservations.get(worker_id)
@@ -476,6 +532,43 @@ class WorkerManager:
             call_id, "computer.cli", {"run_id": run_id, "action": action, "observe": observe, "output": output},
             timeout,
         )
+
+    async def browser_frame(self, worker_id: str, run_id: str) -> bytes | None:
+        worker = self._get_worker(worker_id, run_id)
+        if worker.capabilities.get("environment") != "cloud-browser" or worker.capabilities.get("browser_view") is not True:
+            return None
+        result = await worker.request(secrets.token_hex(16), "browser.frame", {"run_id": run_id}, 5)
+        return result.get("image") if result.get("mime_type") == "image/jpeg" else None
+
+    @asynccontextmanager
+    async def watch_browser(self, worker_id: str, run_id: str):
+        worker = self._get_worker(worker_id, run_id)
+        if worker.capabilities.get("environment") != "cloud-browser" or worker.capabilities.get("browser_stream") is not True:
+            raise WorkerUnavailable("Live preview is unavailable on this worker.")
+        if len(worker.browser_streams) >= MAX_BROWSER_VIEWERS:
+            raise WorkerUnavailable("The browser already has the maximum number of viewers.")
+        stream_id = secrets.token_hex(16)
+        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=1)
+        worker.browser_streams[stream_id] = queue
+
+        async def send(event):
+            async with worker.send_lock:
+                await worker.websocket.send_text(encode({"event": event, "stream_id": stream_id, "run_id": run_id}))
+
+        try:
+            async with asyncio.timeout(2):
+                await send("browser.subscribe")
+            yield queue
+        except (WebSocketDisconnect, OSError, RuntimeError) as error:
+            raise WorkerDisconnected(worker_id) from error
+        finally:
+            worker.browser_streams.pop(stream_id, None)
+            if self._workers.get(worker_id) is worker:
+                with move_on_after(2, shield=True):
+                    try:
+                        await send("browser.unsubscribe")
+                    except (WebSocketDisconnect, OSError, RuntimeError):
+                        pass
 
     async def stage_artifact(self, worker_id: str, run_id: str, path: str, content: bytes) -> None:
         if not isinstance(content, bytes) or len(content) > MAX_ARTIFACT_FILE_BYTES:
