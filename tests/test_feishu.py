@@ -515,6 +515,41 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({run["task"]: run["status"] for run in runs},
                              {"执行两条命令": "cancelled", "继续下一条": "completed"})
 
+    async def test_paused_run_does_not_lock_the_chat(self):
+        """被重启打断的 paused 任务不应该把会话和 /new 一起锁死。"""
+        app = self.app()
+        async with app.router.lifespan_context(app), self.client(app) as client:
+            (await client.put(SETTINGS_URL, json=CONFIG)).raise_for_status()
+            await self.connected(client)
+            transport = self.transports[-1]
+            await transport.receive("om_before", ALLOWED[0], "第一条消息")
+
+            async def runs():
+                return (await client.get("/v1/runs")).raise_for_status().json()
+
+            async def awaiting():
+                return next((run for run in await runs() if run["status"] == "awaiting_approval"), None)
+
+            first = await eventually(awaiting, timeout=8)
+            # 模拟服务重启：running -> paused，错误信息与 recover_interrupted 一致
+            dbs = list(self.settings.data_dir.rglob("*.sqlite3"))
+            with closing(sqlite3.connect(dbs[0])) as db:
+                db.execute("UPDATE runs SET status='paused', error=? WHERE id=?",
+                           ("Server restarted. Resume explicitly to continue.", first["id"]))
+                db.commit()
+
+            # 新消息到达时立刻清掉占位的 paused 任务并重新起跑（事件驱动，无轮询）
+            await transport.receive("om_after", ALLOWED[0], "重启之后")
+            self.assertIn("重启之后", await eventually(
+                lambda: next((text for mid, text, _ in transport.replies
+                              if mid == "om_after" and "重启之后" in text), None), timeout=15))
+            statuses = {run["task"]: run["status"] for run in await runs()}
+            self.assertEqual(statuses["第一条消息"], "cancelled")
+            self.assertEqual(statuses["重启之后"], "completed")
+
+            await transport.receive("om_new_after", ALLOWED[0], "/new")
+            self.assertIn("已开启新会话", await self.reply_to(transport, "om_new_after"))
+
     async def test_inbound_text_reuses_sessions_and_approves_from_feishu(self):
         app = self.app()
         async with app.router.lifespan_context(app), self.client(app) as client:
@@ -543,10 +578,11 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("第二条消息", [run["task"] for run in await runs()])
             await eventually(lambda: any(mid == "om_first" and "审批" in text for mid, text, _ in transport.replies),
                              timeout=8)
-            await transport.receive("om_new_busy", ALLOWED[0], "/new")
-            self.assertIn("任务未结束", await self.reply_to(transport, "om_new_busy"))
             await transport.receive("om_status_busy", ALLOWED[0], "/status")
             self.assertIn("审批", await self.reply_to(transport, "om_status_busy"))
+            # 有任务在跑时 /new 也必须能开新会话（旧任务留在旧会话里继续跑）
+            await transport.receive("om_new_busy", ALLOWED[0], "/new")
+            self.assertIn("已开启新会话", await self.reply_to(transport, "om_new_busy"))
 
             await eventually(lambda: "om_first" in transport.typing, timeout=8)
             approval = next(elements for mid, elements in transport.cards if mid == "om_first")
@@ -555,14 +591,15 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(transport.on_action(ALLOWED[0], value)["toast"]["type"], "success")
             self.assertEqual(transport.on_action(ALLOWED[0], value)["toast"]["type"], "info")
             expected = {("om_first", "首条回复"), ("om_second", "收到 第二条消息"), ("om_other", "收到 另一位用户")}
-            await eventually(lambda: expected <= {(mid, text) for mid, text, _ in transport.replies}, timeout=8)
+            await eventually(lambda: expected <= {(mid, text) for mid, text, _ in transport.replies}, timeout=10)
             await eventually(lambda: not transport.typing, timeout=8)
             first_cards = [elements[0] for mid, elements in transport.cards if mid == "om_first"]
             self.assertEqual(first_cards[-1], {"tag": "markdown", "content": "首条回复", "text_size": "reply_body"})
             records = await runs()
             self.assertCountEqual([run["task"] for run in records], ["第一条消息", "第二条消息", "另一位用户"])
             sessions = {run["task"]: run["session_id"] for run in records}
-            self.assertEqual(sessions["第一条消息"], sessions["第二条消息"])
+            # 已经 /new 过，第二条消息落在新会话；第一条留在旧会话
+            self.assertNotEqual(sessions["第一条消息"], sessions["第二条消息"])
             self.assertNotEqual(sessions["第一条消息"], sessions["另一位用户"])
             self.assertEqual(len(self.worker.calls), 1)
             self.assertEqual(len({uid for _, _, uid in transport.replies}), len(transport.replies))
@@ -589,8 +626,8 @@ class FeishuTest(unittest.IsolatedAsyncioTestCase):
             await transport.receive("om_recalled", ALLOWED[0], "已撤回的消息")
             await transport.receive("om_third", ALLOWED[0], "第三条消息")
             await eventually(lambda: any(mid == "om_third" for mid, _, _ in transport.replies), timeout=8)
-            records = (await client.get(f"/v1/sessions/{sessions['第一条消息']}/runs")).raise_for_status().json()
-            self.assertEqual([run["task"] for run in records], ["第一条消息", "第二条消息", "已撤回的消息", "第三条消息"])
+            records = (await client.get(f"/v1/sessions/{sessions['第二条消息']}/runs")).raise_for_status().json()
+            self.assertEqual([run["task"] for run in records], ["第二条消息", "已撤回的消息", "第三条消息"])
             self.assertEqual({run["channel"] for run in records}, {"feishu"})
             web = (await client.get("/v1/sessions?channel=web")).raise_for_status().json()
             self.assertEqual([item["id"] for item in web], [web_run["session_id"]])

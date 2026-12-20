@@ -26,6 +26,9 @@ from harness.storage.sqlite import Conflict, NotFound, RunStore
 
 
 logger = logging.getLogger(__name__)
+
+# 撞上未结束任务时最多等多久（前一条跑完会自动接上）
+CONFLICT_WAIT_SECONDS = 90
 AppID = Annotated[str, StringConstraints(strip_whitespace=True, max_length=128, pattern=r"^(cli_[A-Za-z0-9_]+)?$")]
 OpenID = Annotated[str, StringConstraints(strip_whitespace=True, max_length=128, pattern=r"^ou_[A-Za-z0-9_]+$")]
 MAX_TASK_LENGTH = 16_000
@@ -400,9 +403,21 @@ class FeishuInbox:
             ORDER BY i.rowid LIMIT 1
         """, (app_id, sender)).fetchone()
 
+    def unfinished_tasks(self, db: Connection, app_id: str, sender: str) -> list[dict]:
+        """这个人的所有未结束收件记录（可能不止一条）。"""
+        rows = db.execute("""
+            SELECT i.run_id, r.id IS NOT NULL AS started, COALESCE(r.status, 'queued') AS status,
+                   COALESCE(r.error, '') AS error, i.message_id, i.task
+            FROM feishu_inbox i LEFT JOIN runs r ON r.id = i.run_id
+            WHERE i.app_id = ? AND i.sender = ? AND i.finished = 0 AND i.command_reply IS NULL
+                AND (r.status IS NULL OR r.status IN ('queued', 'running', 'awaiting_approval', 'paused'))
+            ORDER BY i.rowid
+        """, (app_id, sender)).fetchall()
+        return [dict(row) for row in rows]
+
     def unfinished_status(self, db: Connection, app_id: str, sender: str) -> str | None:
-        row = self.unfinished_task(db, app_id, sender)
-        return row["status"] if row else None
+        tasks = self.unfinished_tasks(db, app_id, sender)
+        return tasks[0]["status"] if tasks else None
 
     @staticmethod
     def last_run_status(db: Connection, session_id: str | None) -> str | None:
@@ -441,6 +456,8 @@ class FeishuService:
         self._connected = False
         self._connection_error: str | None = None
         self._delivery_error: str | None = None
+        self._recovered = False
+        self._conflict_since: dict[str, float] = {}
 
     def status(self) -> dict:
         config = self.config
@@ -535,12 +552,20 @@ class FeishuService:
             state = (self.inbox.unfinished_status(db, app_id, sender)
                      or self.inbox.last_run_status(db, session_id))
             status = TASK_STATES.get(state, "暂无任务")
-            return f"任务状态：{status}\n当前模型：{self._current_model(provider_id, model_id)}"
+            hint = ("\n这个任务已经暂停了，可以发 /stop 取消，或发 /new 直接开新会话。"
+                    if state == "paused" else "")
+            return f"任务状态：{status}{hint}\n当前模型：{self._current_model(provider_id, model_id)}"
         if name == "new":
-            if self.inbox.unfinished_status(db, app_id, sender):
-                return "还有任务未结束。处理完后再发送 /new。"
+            # 新会话天然有独立的 run 命名空间，所以任何情况下都允许开新会话。
+            # 旧会话里已经没有活着的任务（paused / 孤儿记录）就先清理掉，再切换。
+            leftovers = self.inbox.unfinished_tasks(db, app_id, sender)
+            active = [task["status"] for task in leftovers if task["started"]
+                      and task["status"] in ("queued", "running", "awaiting_approval")]
+            self._discard_stale_runs(db, leftovers)
             session_id = self.store.create_session("feishu", db=db)
             self.inbox.use_session(db, app_id, sender, session_id)
+            if active:
+                return "已开启新会话。上一个任务还在跑，发 /stop 可以取消。"
             return "已开启新会话。之前的对话可在网页查看。"
         if not argument:
             return (f"当前模型：{self._current_model(provider_id, model_id)}\n"
@@ -634,10 +659,13 @@ class FeishuService:
                     return
                 if command := SLASH_COMMAND.fullmatch(task):
                     name, argument = command[1].lower(), (command[2] or "").strip()
+                    self._clear_paused_blocker(config.app_id, sender)
                     self.inbox.enqueue_command(config.app_id, message_id, sender,
                                                lambda db: self._slash_reply(db, config.app_id, sender, name, argument),
                                                stop=name == "stop" and not argument)
                     return
+            # 新消息进来时就地清掉「被重启打断、还占着会话」的旧任务
+            self._clear_paused_blocker(config.app_id, sender)
             self.inbox.enqueue(config.app_id, message_id, sender, task[:MAX_TASK_LENGTH + 1], attachments)
             reaction_wake.set()
 
@@ -721,6 +749,9 @@ class FeishuService:
                     logger.warning("Feishu message processing failed (%s)", type(error).__name__)
                     await asyncio.sleep(4)
                 if self._connected:
+                    if not self._recovered:
+                        self._recovered = True
+                        await self._recover_once(transport)
                     for item in self.inbox.pending(app_id):
                         run_id = item["run_id"]
                         if item["sender"] in allowed and run_id not in inflight:
@@ -771,7 +802,8 @@ class FeishuService:
                               "任务正在等待审批。", cards=approval_cards(run))
         elif status == "paused":
             await self._reply(item, transport, f"paused:{run['updated_at']}",
-                              "任务已暂停。请在 Mini Harness 网页打开对应会话，恢复或取消任务。")
+                              "任务已暂停。可以在网页打开会话恢复，或发 /stop 取消；"
+                              "想直接开新的就发 /new。")
         elif terminal:
             if item["reaction_id"] is None:
                 return
@@ -805,9 +837,27 @@ class FeishuService:
                 upload_ids.append(self.store.add_upload(name, content)["id"])
             # Reuse the inbox ID so a restart recovers a submitted run.
             self.start_run(item["task"], session_id, run_id, upload_ids=upload_ids)
+            self._conflict_since.pop(run_id, None)
         except Conflict:
-            # A prior run in this session may still be active.
-            pass
+            # 会话被「重启打断的 paused 任务」占着时，收到新消息就地清掉再重试一次，
+            # 完全由消息事件触发，不需要后台轮询。
+            if self._clear_paused_blocker(item["app_id"], item["sender"]):
+                try:
+                    self.start_run(item["task"], session_id, run_id, upload_ids=upload_ids)
+                    self._conflict_since.pop(run_id, None)
+                    return
+                except Conflict:
+                    pass
+            # 会话里已有未结束的 run：前一条跑完会自动接上，所以先重试；
+            # 但久等不下（典型是被重启打断的 paused 任务占着）就必须回话并收尾，
+            # 否则这条收件记录会永远挂着，最后把 /new 也一起堵死。
+            since = self._conflict_since.setdefault(run_id, time())
+            if time() - since >= CONFLICT_WAIT_SECONDS and self.inbox.is_pending(run_id):
+                self._conflict_since.pop(run_id, None)
+                await self._reply(item, transport, "conflict",
+                                  "上一条任务一直没结束（可能被重启打断了）。发 /status 看状态，"
+                                  "或发 /stop 取消；想直接开新的就发 /new。",
+                                  finished=True)
         finally:
             if upload_ids:
                 self.store.discard_unattached_uploads(upload_ids)
@@ -930,6 +980,77 @@ class FeishuService:
             if not flush:
                 seq = item["progress_seq"]
         self.inbox.progress_saved(item, seq, message_id)
+
+    def _discard_stale_runs(self, db: Connection, tasks: list[dict]):
+        """把已经没救的收件记录（paused / 没有对应 run）收尾，释放会话。"""
+        for task in tasks:
+            # 还没开始跑的排队消息保持原样（会在新会话里继续跑）；
+            # 只清理永远不会再动的暂停任务。
+            if task["started"] and task["status"] == "paused":
+                db.execute("UPDATE runs SET status='cancelled', error=?, updated_at=datetime('now') "
+                           "WHERE id=? AND status='paused'",
+                           ("旧任务未结束，开启新会话时自动取消。", task["run_id"]))
+                db.execute("UPDATE feishu_inbox SET finished=1, task='' "
+                           "WHERE run_id=? AND finished=0", (task["run_id"],))
+
+    @staticmethod
+    def _stub_item(row: dict) -> dict:
+        return {"run_id": row["run_id"], "message_id": row["message_id"],
+                "reply_key": None, "reply_parts": 0}
+
+    def _clear_paused_blocker(self, app_id: str, sender: str) -> bool:
+        """把占着会话的「被重启打断」的 paused 任务就地取消，返回是否清过。"""
+        with self.store.connect() as db:
+            tasks = self.inbox.unfinished_tasks(db, app_id, sender)
+        cleared = False
+        for task in tasks:
+            if not task["started"] or task["status"] != "paused":
+                continue
+            if "Server restarted" not in task["error"]:
+                continue
+            try:
+                self.store.transition(task["run_id"], {"paused"}, "cancelled",
+                                      error="服务重启打断了任务，收到新消息时自动取消。")
+            except Conflict:
+                continue
+            with self.store.connect() as db:
+                db.execute("UPDATE feishu_inbox SET finished=1, task='' "
+                           "WHERE run_id=? AND finished=0", (task["run_id"],))
+            cleared = True
+        return cleared
+
+    async def _recover_once(self, transport):
+        """服务启动后跑一次：收拾上次被打断的任务和孤儿收件记录。不做周期轮询。"""
+        try:
+            with self.store.connect() as db:
+                interrupted = [dict(row) for row in db.execute("""
+                    SELECT i.run_id, i.message_id FROM feishu_inbox i JOIN runs r ON r.id = i.run_id
+                    WHERE i.finished = 0 AND i.command_reply IS NULL
+                      AND r.status = 'paused' AND COALESCE(r.error, '') LIKE '%Server restarted%'
+                """)]
+                orphans = [dict(row) for row in db.execute("""
+                    SELECT i.run_id, i.message_id FROM feishu_inbox i
+                    LEFT JOIN runs r ON r.id = i.run_id
+                    WHERE i.finished = 0 AND i.command_reply IS NULL AND r.id IS NULL
+                """)]
+            for row in interrupted:
+                try:
+                    self.store.transition(row["run_id"], {"paused"}, "cancelled",
+                                          error="服务重启打断了任务，已自动取消。")
+                except Conflict:
+                    continue
+                await self._reply(self._stub_item(row), transport, "recovered",
+                                  "上次任务被重启打断了，已经自动取消。直接继续发消息就好。",
+                                  finished=True)
+            for row in orphans:
+                with self.store.connect() as db:
+                    db.execute("UPDATE feishu_inbox SET finished=1, task='' "
+                               "WHERE run_id=? AND finished=0", (row["run_id"],))
+                await self._reply(self._stub_item(row), transport, "orphan",
+                                  "这条消息当时没能启动任务（会话被占着），已自动清理，再发一次就好。",
+                                  finished=True)
+        except Exception:  # 自愈失败不能影响正常收消息
+            logger.exception("Feishu inbox recovery failed")
 
     async def _reply(self, item: dict, transport, key: str, text: str, *, finished: bool = False,
                      markdown: bool = False, cards: list[dict] | None = None):
