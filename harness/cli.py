@@ -10,6 +10,9 @@ from urllib.parse import quote
 
 import httpx
 
+from harness.scheduler.commands import add_commands as add_schedule_commands, fields_from_args
+from harness.scheduler.triggers import ScheduleError
+
 
 def main():
     parser = argparse.ArgumentParser(prog="mini-harness")
@@ -28,6 +31,7 @@ def main():
     local = commands.add_parser("local", help="Start the local server and workers")
     local.add_argument("--headless", action="store_true", help="Start the browser Workers without desktop control")
     commands.add_parser("workers")
+    add_schedule_commands(commands)
     browser = commands.add_parser("browser", help="Save a frame from a run's built-in browser")
     browser.add_argument("run_id")
     browser.add_argument("--output", type=Path, required=True, help="Destination JPEG file")
@@ -109,6 +113,25 @@ def main():
                         result = send("GET", f"/v1/runs/{result['id']}")
             elif command == "workers":
                 result = send("GET", "/v1/workers")
+            elif command == "schedule":
+                action = args.schedule_action
+                path = "/v1/schedules"
+                if action == "create":
+                    result = send("POST", path, json=fields_from_args(args))
+                elif action == "list":
+                    result = send("GET", path)
+                else:
+                    path += "/" + quote(args.schedule_id, safe="")
+                    if action == "get":
+                        result = send("GET", path)
+                    elif action == "history":
+                        result = send("GET", path + "/history", params={"limit": args.limit})
+                    elif action == "update":
+                        result = send("PATCH", path, json=fields_from_args(args))
+                    elif action == "delete":
+                        result = send("DELETE", path)
+                    else:
+                        result = send("POST", path + "/" + action)
             elif command == "browser":
                 response = request("GET", f"/v1/runs/{quote(args.run_id, safe='')}/browser")
                 if response.status_code == 204:
@@ -165,6 +188,9 @@ def main():
                     })
                 else:
                     result = send("POST", path + "/" + command)
+        except ScheduleError as error:
+            print(str(error), file=sys.stderr)
+            raise SystemExit(1) from error
         except httpx.RequestError as error:
             print(f"API request failed: {error}", file=sys.stderr)
             raise SystemExit(1) from error

@@ -3,13 +3,16 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from harness.core.compaction import COMPACT_GUIDANCE
 from harness.core.multimodal import VisualContext, has_visual_result
 from harness.execution.protocol import MAX_BASH_TIMEOUT
 from harness.memory.commands import MEMORY_GUIDANCE
 from harness.memory.history import references_history
+from harness.scheduler.commands import SCHEDULE_GUIDANCE
 
 DEFAULT_BASH_TIMEOUT = 120
 
@@ -165,7 +168,9 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         return not any(re.search(pattern, text, re.IGNORECASE) for pattern in disabled_patterns)
 
-    system = [SYSTEM, COMPACT_GUIDANCE]
+    system = [SYSTEM, COMPACT_GUIDANCE, SCHEDULE_GUIDANCE,
+              "Current time for scheduling: " + datetime.now(UTC).astimezone(ZoneInfo("Asia/Shanghai")).isoformat()
+              + " (Asia/Shanghai). Interpret relative times using the user's time zone when specified."]
     if image_unavailable:
         system.append(TEXT_ONLY_GUIDANCE)
     if memory_enabled:
@@ -192,6 +197,10 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
             if run.get("channel") == "feishu":
                 system.append("This is a Feishu chat. Registered deliverables are queued as chat attachments. "
                               "Describe what you registered without claiming delivery or directing the user to a side panel.")
+    if run.get("delivery_channel") == "feishu":
+        system.append("This scheduled run queues its final answer and registered output files for Feishu delivery. "
+                      "Do not separately send the same result to Feishu. Describe the result without claiming the "
+                      "messages or files have already been delivered.")
     channel = {"feishu": "Feishu", "web": "Web or CLI"}.get(run.get("channel"), "unknown")
     system.append("Interaction channel: " + channel + ". The channel does not determine where tools run.")
     if execution_context is not None:

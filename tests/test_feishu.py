@@ -33,6 +33,8 @@ class FakeFeishuTransport:
         self.card_updates = []
         self.activity = []
         self.uploaded = {}
+        self.sent_users = []
+        self.sent_user_resources = []
         self.uneditable_cards = set()
         self.recalled = set()
         self.stopped = False
@@ -71,6 +73,13 @@ class FakeFeishuTransport:
 
     async def reply_resource(self, message_id, uuid, key, *, image=False):
         self.activity.append(("image" if image else "file", message_id, self.uploaded[key]))
+
+    async def send_user(self, open_id, text, uuid, *, card=None):
+        self.sent_users.append((open_id, text, uuid, card))
+        return f"om_{uuid}"
+
+    async def send_user_resource(self, open_id, uuid, key, *, image=False):
+        self.sent_user_resources.append((open_id, uuid, self.uploaded[key], image))
 
     async def update_card(self, message_id, card):
         self.card_updates.append((message_id, card))

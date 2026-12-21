@@ -1,0 +1,22 @@
+.schedule-entry { margin: 9px 0 3px; padding: 10px 12px; text-align: left; border: 0; border-radius: 9px; background: transparent; color: var(--ink); cursor: pointer; font-weight: 600; }
+.schedule-entry:hover { background: var(--soft); }
+#schedule-dialog { width: min(860px, calc(100vw - 32px)); max-height: min(86vh, 900px); padding: 24px; overflow: auto; }
+.schedule-header, .schedule-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.schedule-header { border-bottom: 1px solid var(--line); padding-bottom: 14px; margin-bottom: 16px; }
+.schedule-header h2 { margin: 0 0 4px; }
+.schedule-header p, .schedule-hint, .schedule-card p { margin: 4px 0; color: var(--muted); font-size: 13px; }
+#schedule-close { font-size: 25px; line-height: 1; border: 0; background: transparent; color: var(--ink); cursor: pointer; }
+.schedule-toolbar { margin: 0 0 14px; font-weight: 600; }
+.schedule-toolbar h3 { margin: 0; }
+.schedule-card { padding: 16px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 12px; }
+.schedule-card h3 { margin: 0 0 7px; font-size: 15px; overflow-wrap: anywhere; }
+.schedule-card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.schedule-card-actions button, .schedule-toolbar button, #schedule-dialog .dialog-actions button { cursor: pointer; }
+.schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+#schedule-form label { display: block; margin: 10px 0 5px; }
+#schedule-form input, #schedule-form select, #schedule-form textarea { width: 100%; box-sizing: border-box; }
+#schedule-form select { min-height: 39px; border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: var(--surface); color: var(--ink); }
+#schedule-form textarea { resize: vertical; }
+.schedule-preview { white-space: pre-line; font-size: 13px; color: var(--muted); }
+#schedule-message { color: #c53f55; font-size: 13px; overflow-wrap: anywhere; }
+@media (max-width: 600px) { #schedule-dialog { padding: 18px; } .schedule-grid { grid-template-columns: 1fr; } }

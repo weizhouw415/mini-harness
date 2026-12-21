@@ -121,6 +121,19 @@ class HistorySearch:
             raise NotFound("Session not found.")
         if not include_global:
             return "r.session_id=?", [session_id]
+        # A Feishu-created schedule runs in a Web session so its results are
+        # visible there, but it must retain the sender's history scope.
+        if current_run_id and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schedule_executions'").fetchone():
+            scheduled = db.execute("""SELECT s.owner_id FROM schedule_executions e
+                JOIN schedules s ON s.id=e.schedule_id WHERE e.run_id=? AND s.owner_type='feishu'""",
+                (current_run_id,)).fetchone()
+            if scheduled:
+                app_id, sender = json.loads(scheduled["owner_id"])
+                return ("(r.session_id=? OR (s.channel='feishu' AND EXISTS "
+                        "(SELECT 1 FROM feishu_inbox i WHERE i.run_id=r.id AND i.app_id=? AND i.sender=?)) "
+                        "OR EXISTS (SELECT 1 FROM schedule_executions se JOIN schedules sc ON sc.id=se.schedule_id "
+                        "WHERE se.run_id=r.id AND sc.owner_type='feishu' AND sc.owner_id=?))",
+                        [session_id, app_id, sender, scheduled["owner_id"]])
         if session["channel"] == "web":
             # The instance owner can already inspect both channels in the Web UI.
             # Feishu requests still use the sender-bound scope below.

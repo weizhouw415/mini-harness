@@ -26,6 +26,7 @@ from harness.execution.router import (
     WorkerCallError, WorkerConnection, WorkerDisconnected, WorkerManager, WorkerUnavailable, desktop_workspace_id,
 )
 from harness.memory.commands import is_memory_command, run_memory_command
+from harness.scheduler.commands import MUTATIONS, is_schedule_command, parse_command, run_schedule_command
 from harness.memory.history import references_history
 from harness.memory.working import working_checkpoint
 from harness.storage.sqlite import RunStore
@@ -46,6 +47,7 @@ class Agent:
         self.settings, self.store, self.workers, self.llm = settings, store, workers, llm
         self.capability_config = capability_config
         self.memory_store, self.memory_config = memory_store, memory_config
+        self.schedule_service = None
         self.tasks: dict[str, asyncio.Task] = {}
 
     def schedule(self, run_id: str):
@@ -166,6 +168,8 @@ class Agent:
     async def _loop(self, run: dict, capabilities: dict, skill_profiles=(), skill_directory="", *,
                     routed_workers: dict[str, WorkerConnection] | None = None):
         run_id = run["id"]
+        if self.schedule_service and self.schedule_service.delivers_to_feishu(run_id):
+            run = {**run, "delivery_channel": "feishu"}
         llm = llm_for_provider(self.llm, run["model_provider_id"], session_id=run["session_id"], model_id=run["model_id"])
         snapshots = [event["data"] for event in self.store.events(run_id, include_deltas=False)
                      if event["type"] == "capability_snapshot"]
@@ -476,6 +480,30 @@ class Agent:
                 self._result(run_id, call, {"error": str(error)})
                 continue
             tool, args = event["tool"], event["arguments"]
+            if event.get("schedule_command"):
+                try:
+                    command = parse_command(args["command"])
+                    if self.schedule_service is None:
+                        raise ValueError("Scheduled tasks are unavailable.")
+                except ValueError as error:
+                    self._result(run_id, call, {"exit_code": 1, "stdout": "", "stderr": str(error)}, tool=tool)
+                    continue
+                if approvals.get(call_id) is False:
+                    self._result(run_id, call, {"error": "The operator declined this action."}, tool=tool)
+                    continue
+                approval_mode = self.store.get(run_id)["approval_mode"]
+                needs_confirmation = command.schedule_action in MUTATIONS and approval_mode == "manual"
+                if needs_confirmation and call_id not in approvals:
+                    event["reason"] = "完全手动模式需要确认定时任务操作。"
+                    request_event = ("approval_requested", event) if event != previous_request else None
+                    self.store.transition(run_id, {"running"}, "awaiting_approval", approval=event, event=request_event)
+                    return False
+                if command.schedule_action in MUTATIONS and call_id not in approvals:
+                    event["auto_approval_reason"] = "按当前审批模式直接执行定时任务命令。"
+                self.store.event(run_id, "tool_call", event)
+                result = run_schedule_command(self.schedule_service, command, run)
+                self._result(run_id, call, result, tool=tool)
+                continue
             if event.get("memory_command"):
                 self.store.event(run_id, "tool_call", event)
                 result = await asyncio.to_thread(run_memory_command, args["command"], self.memory_store,
@@ -564,6 +592,9 @@ class Agent:
             return event
         if is_memory_command(args["command"]):
             event["memory_command"] = True
+            return event
+        if is_schedule_command(args["command"]):
+            event["schedule_command"] = True
             return event
         if is_compact_command(args["command"]):
             event["compact_command"] = True
