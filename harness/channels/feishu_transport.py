@@ -290,6 +290,29 @@ class FeishuTransport:
             return sent_id
         return None
 
+    async def _send_user(self, open_id: str, uuid: str, kind: str, content: dict) -> dict:
+        if not isinstance(open_id, str) or not OPEN_ID.fullmatch(open_id):
+            raise FeishuTransportError("无效的飞书用户 Open ID。")
+        payload = {"receive_id": open_id, "msg_type": kind, "uuid": uuid,
+                   "content": json.dumps(content, ensure_ascii=False)}
+        return await self._authenticated_request("/open-apis/im/v1/messages", "发送飞书消息",
+                                                 params={"receive_id_type": "open_id"}, json=payload)
+
+    async def send_user(self, open_id: str, text: str, uuid: str, *, card: dict | None = None) -> str | None:
+        try:
+            result = await self._send_user(open_id, uuid, "interactive" if card is not None else "text",
+                                           card if card is not None else {"text": text})
+        except FeishuTransportError as error:
+            if card is None or error.code != 230099 or not text:
+                raise
+            return await self.send_user(open_id, text, uuid + "-text")
+        sent_id = _object(result.get("data")).get("message_id")
+        return sent_id if isinstance(sent_id, str) and MESSAGE_ID.fullmatch(sent_id) else None
+
+    async def send_user_resource(self, open_id: str, uuid: str, key: str, *, image: bool = False):
+        kind = "image" if image else "file"
+        await self._send_user(open_id, uuid, kind, {f"{kind}_key": key})
+
     async def upload_resource(self, path: Path, name: str, mime_type: str, *, image: bool = False) -> str:
         if image:
             endpoint, field, data = "images", "image", {"image_type": "message"}

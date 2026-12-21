@@ -32,6 +32,9 @@ from harness.memory.store import MemoryStore
 from harness.memory.jobs import MemoryJobs
 from harness.power import KeepAwake
 from harness.skills.jobs import SkillReviewJobs
+from harness.scheduler.jobs import ScheduleJobs
+from harness.scheduler.service import ScheduleService
+from harness.scheduler.triggers import ScheduleError
 
 
 class RunRequest(BaseModel):
@@ -44,6 +47,25 @@ class RunRequest(BaseModel):
     upload_ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(
         default_factory=list, max_length=MAX_UPLOADS,
     )
+
+
+class ScheduleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    name: str | None = None
+    task: str | None = None
+    cron: str | None = None
+    every: str | None = None
+    at: str | None = None
+    local_at: str | None = None
+    delay: str | None = Field(default=None, alias="in")
+    timezone: str | None = None
+    worker_id: str | None = None
+    approval_mode: Literal["auto", "manual", "allow"] | None = None
+    max_runs: int | None = None
+    delivery_channel: Literal["web", "feishu"] | None = None
+    delivery_recipient: str | None = None
+    session_id: str | None = None
+    paused: StrictBool | None = None
 
 
 class ApprovalRequest(BaseModel):
@@ -152,6 +174,9 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
                   memory_store=memory_store, memory_config=memory_config)
     memory_jobs = MemoryJobs(store, memory_store, llm, memory_config)
     skill_jobs = SkillReviewJobs(store, llm, settings.skills_dir)
+    schedules = ScheduleService(store, agent)
+    schedule_jobs = ScheduleJobs(schedules)
+    agent.schedule_service = schedules
 
     def start(task: str, session_id: str | None, worker_id: str | None,
               approval_mode: Literal["manual", "auto", "allow", "legacy"] = "legacy",
@@ -201,13 +226,17 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
 
     feishu = FeishuService(store, start_feishu, feishu_transport_factory, decide_feishu,
                            model_config=model_config, cancel_task=cancel_task)
+    schedules.feishu_settings = lambda: feishu.config
     feishu_registration = FeishuRegistration(feishu)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         store.recover_interrupted()
+        for run_id in schedules.release_obsolete_create_approvals():
+            agent.schedule(run_id)
         memory_jobs.start()
         skill_jobs.start()
+        schedule_jobs.start()
         feishu.start()
         try:
             if keep_awake.enabled:
@@ -220,12 +249,16 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             keep_awake.stop()
             await feishu_registration.stop()
             await feishu.stop()
+            await schedule_jobs.stop()
             await skill_jobs.stop()
             await memory_jobs.stop()
             await agent.stop()
 
     app = FastAPI(title="Mini Harness", version="0.1.0", lifespan=lifespan)
     app.state.store, app.state.workers = store, workers
+    app.state.schedules = schedules
+    app.state.schedule_jobs = schedule_jobs
+    app.state.feishu = feishu
 
     async def authorize(authorization: str = Header(default="")):
         prefix, _, value = authorization.partition(" ")
@@ -264,6 +297,10 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     async def conflict(_, error):
         return JSONResponse({"detail": str(error)}, 409)
 
+    @app.exception_handler(ScheduleError)
+    async def schedule_error(_, error):
+        return JSONResponse({"detail": str(error)}, 422)
+
     @app.exception_handler(ModelError)
     async def model_error(_, error):
         return JSONResponse({"detail": str(error)}, 502)
@@ -286,6 +323,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         "index.html": "text/html",
         "logo.svg": "image/svg+xml",
         "app.js": "text/javascript",
+        "schedule.js": "text/javascript",
+        "schedule.css": "text/css",
         "appearance.js": "text/javascript",
         "style.css": "text/css",
         "settings.css": "text/css",
@@ -634,6 +673,49 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     async def start_run(request: RunRequest):
         return start(request.task, request.session_id, request.worker_id, request.approval_mode or "legacy",
                      request.upload_ids, worker_target=request.worker_target, route_by_tool=request.route_by_tool)
+
+    @app.get("/v1/schedules", dependencies=control)
+    async def list_schedules():
+        return schedules.list()
+
+    @app.post("/v1/schedules", status_code=201, dependencies=control)
+    async def create_schedule(request: ScheduleRequest):
+        return schedules.create(request.model_dump(exclude_unset=True, by_alias=True))
+
+    @app.post("/v1/schedules/preview", dependencies=control)
+    async def preview_schedule(request: ScheduleRequest):
+        return schedules.preview(request.model_dump(exclude_unset=True, by_alias=True))
+
+    @app.get("/v1/schedules/{schedule_id}", dependencies=control)
+    async def get_schedule(schedule_id: str):
+        return schedules.get(schedule_id)
+
+    @app.patch("/v1/schedules/{schedule_id}", dependencies=control)
+    async def update_schedule(schedule_id: str, request: ScheduleRequest):
+        fields = request.model_dump(exclude_unset=True, by_alias=True)
+        if "session_id" in fields or "paused" in fields:
+            raise ScheduleError("Use pause or resume to change schedule status. The session cannot be changed.")
+        return schedules.update(schedule_id, fields)
+
+    @app.get("/v1/schedules/{schedule_id}/history", dependencies=control)
+    async def schedule_history(schedule_id: str, limit: int = Query(default=50, ge=1, le=200)):
+        return schedules.history(schedule_id, limit=limit)
+
+    @app.post("/v1/schedules/{schedule_id}/run", status_code=202, dependencies=control)
+    async def run_schedule(schedule_id: str):
+        return schedules.trigger(schedule_id, manual=True)
+
+    @app.post("/v1/schedules/{schedule_id}/pause", dependencies=control)
+    async def pause_schedule(schedule_id: str):
+        return schedules.change_status(schedule_id, "pause")
+
+    @app.post("/v1/schedules/{schedule_id}/resume", dependencies=control)
+    async def resume_schedule(schedule_id: str):
+        return schedules.change_status(schedule_id, "resume")
+
+    @app.delete("/v1/schedules/{schedule_id}", dependencies=control)
+    async def delete_schedule(schedule_id: str):
+        return schedules.change_status(schedule_id, "delete")
 
     @app.get("/v1/runs", dependencies=control)
     async def list_runs():

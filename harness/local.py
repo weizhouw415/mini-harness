@@ -54,8 +54,7 @@ def _load_local_config(config: Path, env: dict[str, str]) -> None:
         raise SystemExit(f"Set HARNESS_API_TOKEN and HARNESS_WORKER_SECRET, or add them to {config}.")
 
 
-def _ensure_feishu_dependencies(env: dict[str, str]):
-    modules = {"lark_channel": "lark-channel-sdk", "lark_oapi": "lark-oapi", "qrcode": "qrcode"}
+def _ensure_dependencies(env: dict[str, str], modules: dict[str, str], label: str):
     missing = {distribution for module, distribution in modules.items() if find_spec(module) is None}
     if not missing:
         return
@@ -76,12 +75,20 @@ def _ensure_feishu_dependencies(env: dict[str, str]):
     if requirements.keys() != missing:
         raise SystemExit("Mini Harness package metadata is out of date. Reinstall Mini Harness and try again.")
 
-    print("Installing Feishu dependencies…", flush=True)
+    print(f"Installing {label} dependencies…", flush=True)
     try:
         subprocess.run([sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input",
                         "install", *requirements.values()], check=True, env=env)
     except subprocess.CalledProcessError as error:
-        raise SystemExit("Could not install Feishu dependencies. Check your Python environment and package index.") from error
+        raise SystemExit(f"Could not install {label} dependencies. Check your Python environment and package index.") from error
+
+
+def _ensure_feishu_dependencies(env: dict[str, str]):
+    _ensure_dependencies(env, {"lark_channel": "lark-channel-sdk", "lark_oapi": "lark-oapi", "qrcode": "qrcode"}, "Feishu")
+
+
+def _ensure_schedule_dependencies(env: dict[str, str]):
+    _ensure_dependencies(env, {"croniter": "croniter", "tzdata": "tzdata"}, "schedule")
 
 
 _HARNESS_COMMAND = re.compile(r"harness\.cli (local|serve)|workers\.(desktop|cloud)")
@@ -207,6 +214,7 @@ def main(*, headless: bool = False):
         env["PYTHONPATH"] = os.pathsep.join([str(checkout), *(str(Path(path).resolve()) for path in python_paths)])
     _load_local_config(data_dir / "local.env", env)
     _ensure_feishu_dependencies(env)
+    _ensure_schedule_dependencies(env)
 
     desktop = not headless and sys.platform in {"darwin", "win32"}
     worker_env = env.copy()

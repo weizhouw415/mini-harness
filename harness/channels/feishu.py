@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool, String
 
 from harness.artifacts.files import MAX_FILE_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOADS, file_name
 from harness.channels.feishu_progress import progress_card
+from harness.channels.feishu_schedules import ScheduledFeishuOutbox
 from harness.channels.feishu_transport import (
     RESOURCE_KEY, FeishuCardUnavailable, FeishuReplyUnavailable, FeishuTransportError,
 )
@@ -366,12 +367,12 @@ class FeishuInbox:
             return db.execute("SELECT 1 FROM feishu_inbox WHERE app_id = ? AND sender = ? AND run_id = ?",
                               (app_id, sender, run_id)).fetchone() is not None
 
-    def waiting_approval(self, app_id: str, sender: str):
+    def waiting_approvals(self, app_id: str, sender: str):
         with self.store.connect() as db:
             return db.execute("""
                 SELECT runs.id, runs.approval FROM feishu_inbox JOIN runs ON runs.id = feishu_inbox.run_id
                 WHERE app_id = ? AND sender = ? AND runs.status = 'awaiting_approval' AND finished = 0
-            """, (app_id, sender)).fetchone()
+            """, (app_id, sender)).fetchall()
 
     def session_for(self, app_id: str, sender: str, *, db: Connection | None = None) -> str | None:
         if db is None:
@@ -446,6 +447,7 @@ class FeishuService:
         self.cancel_task = cancel_task
         self.model_config = model_config
         self.inbox = FeishuInbox(store)
+        self.schedule_outbox = ScheduledFeishuOutbox(store)
         self.path = store.directory / "feishu.json"
         try:
             self.config = FeishuSettings.model_validate_json(self.path.read_bytes())
@@ -616,7 +618,8 @@ class FeishuService:
                 self.config is not config or not isinstance(sender, str) or sender not in allowed
                 or not isinstance(run_id, str) or not isinstance(call_id, str) or type(approved) is not bool
                 or value.get("scope", "once") != "once"
-                or not self.inbox.owns_run(config.app_id, sender, run_id)
+                or not (self.inbox.owns_run(config.app_id, sender, run_id)
+                        or self.schedule_outbox.owns_run(config.app_id, sender, run_id))
             ):
                 return {"toast": {"type": "error", "content": "你无权审批此任务。"}}
             try:
@@ -646,13 +649,15 @@ class FeishuService:
                     acknowledge(message_id, {"toast": {"content": "飞书使用自动审批，高风险操作需要逐次确认。"}})
                     return
                 if command := APPROVAL_COMMAND.fullmatch(task):
-                    pending = self.inbox.waiting_approval(config.app_id, sender)
                     value = {}
-                    if pending:
+                    pending_items = (self.inbox.waiting_approvals(config.app_id, sender)
+                                     + self.schedule_outbox.waiting_approvals(config.app_id, sender))
+                    for pending in pending_items:
                         call_id = json.loads(pending["approval"])["call_id"]
                         if approval_code(pending["id"], call_id) == command[2].lower():
                             value = {"run_id": pending["id"], "call_id": call_id,
                                      "approved": command[1].lower() == "approve"}
+                            break
                     outcome = on_action(sender, value) if value else {
                         "toast": {"content": "此审批已处理或已失效。"}}
                     acknowledge(message_id, outcome)
@@ -756,12 +761,89 @@ class FeishuService:
                         run_id = item["run_id"]
                         if item["sender"] in allowed and run_id not in inflight:
                             inflight[run_id] = asyncio.create_task(self._process(item, transport))
+                    self.schedule_outbox.reconcile(app_id, allowed)
+                    for item in self.schedule_outbox.pending(app_id, allowed):
+                        run_id = item["run_id"]
+                        if run_id not in inflight:
+                            inflight[run_id] = asyncio.create_task(self._process_scheduled(item, transport))
                 # A file upload can be slow. Keep the command lane (including /stop) responsive.
                 await asyncio.sleep(1)
         finally:
             for task in inflight.values():
                 task.cancel()
             await asyncio.gather(*inflight.values(), return_exceptions=True)
+
+    async def _scheduled_message(self, item, transport, key, text, *, card=None):
+        state = self.schedule_outbox.message(item["run_id"], key)
+        if state and state["sent_at"]:
+            return
+        message_uuid = uuid5(NAMESPACE_URL, f"mini-harness/feishu/schedule/{item['run_id']}/{key}").hex
+        await transport.send_user(item["recipient"], text, message_uuid, card=card)
+        self.schedule_outbox.sent(item["run_id"], key)
+
+    async def _scheduled_file(self, item, transport, file):
+        key = "file:" + file["id"]
+        state = self.schedule_outbox.message(item["run_id"], key)
+        if state and state["sent_at"]:
+            return
+        try:
+            metadata, path = self.store.run_file(item["run_id"], file["id"])
+        except NotFound:
+            await self._scheduled_message(item, transport, key, f"附件「{file['name']}」不可用，请在网页查看。")
+            return
+        if metadata["source"] != "output":
+            return
+        if metadata["size"] == 0:
+            await self._scheduled_message(item, transport, key, f"附件「{metadata['name']}」为空，请在网页下载。")
+            return
+        resource_key = state["resource_key"] if state else None
+        if not resource_key:
+            resource_key = await transport.upload_resource(path, metadata["name"], metadata["mime_type"])
+            self.schedule_outbox.resource_saved(item["run_id"], key, resource_key)
+        message_uuid = uuid5(NAMESPACE_URL, f"mini-harness/feishu/schedule/{item['run_id']}/{key}").hex
+        await transport.send_user_resource(item["recipient"], message_uuid, resource_key)
+        self.schedule_outbox.sent(item["run_id"], key)
+
+    async def _process_scheduled(self, item, transport):
+        status, run_id = item["run_status"], item["run_id"]
+        try:
+            if status == "awaiting_approval":
+                run = self.store.get(run_id)
+                if run["status"] != "awaiting_approval" or not run["approval"]:
+                    return
+                for index, card in enumerate(approval_cards(run)):
+                    text = f"**定时任务 · {item['name']}**\n\n" + card["body"]["elements"][0]["content"]
+                    card["body"]["elements"][0]["content"] = text
+                    await self._scheduled_message(item, transport, f"approval:{run['approval']['call_id']}:{index}", text, card=card)
+                self.schedule_outbox.sent(run_id, "approval_done:" + run["approval"]["call_id"])
+                self.schedule_outbox.succeeded(run_id)
+            elif status == "paused":
+                run = self.store.get(run_id)
+                if run["status"] != "paused" or run["updated_at"] != item["run_updated_at"]:
+                    return
+                await self._scheduled_message(item, transport, "paused:" + item["run_updated_at"],
+                                              f"定时任务「{item['name']}」已暂停，请在 Mini Harness 网页恢复或取消。")
+                self.schedule_outbox.succeeded(run_id)
+            elif status in {"completed", "failed", "cancelled"}:
+                result = {"completed": item["output"] or "任务已完成。", "failed": "任务失败，请在网页查看运行轨迹。",
+                          "cancelled": "任务已取消。"}[status]
+                text = f"**定时任务 · {item['name']}**\n\n{result}"
+                for index, part in enumerate(markdown_parts(text)):
+                    await self._scheduled_message(item, transport, f"result:{index}", part, card=markdown_card(part, reply_body=True))
+                outputs = {}
+                for file in self.store.files(run_id):
+                    if file["source"] == "output" and (file["path"] not in outputs or
+                            file["version"] > outputs[file["path"]]["version"]):
+                        outputs[file["path"]] = file
+                for file in outputs.values():
+                    await self._scheduled_file(item, transport, file)
+                self.schedule_outbox.succeeded(run_id, finished=True)
+        except Exception as error:
+            message = str(error) if isinstance(error, FeishuTransportError) else "飞书定时任务投递失败，请检查服务日志。"
+            if not isinstance(error, FeishuTransportError):
+                logger.exception("Could not deliver scheduled run %s", run_id)
+            self.schedule_outbox.failed(run_id, message)
+            raise FeishuTransportError(message, code=getattr(error, "code", None)) from error
 
     async def _process(self, item: dict, transport):
         run_id = item["run_id"]

@@ -28,7 +28,7 @@ const idPattern = /^[a-f0-9]{32}$/;
 const approvalHints = {
   manual: "每次工具调用都等你确认",
   auto: "日常操作自动通过，rm -rf 等高风险命令需确认",
-  allow: "所有工具调用都直接执行",
+  allow: "工具调用直接执行，部分定时任务变更需要确认",
 };
 const attachmentLimits = { count: 8, file: 20 * 1024 ** 2, total: 40 * 1024 ** 2 };
 const fileSizeFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });

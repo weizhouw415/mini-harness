@@ -33,6 +33,44 @@ CLI 默认与网页一样按操作自动选择环境。需要固定到指定节�
 - **自动审批**直接放行日常终端命令和 Worker 支持的界面操作。识别到 `rm -rf`、磁盘格式化等高风险命令时等待确认。运行轨迹会记录审批理由。规则检查提交的命令，脚本内部的行为仍由 Worker 权限限制。
 - **完全允许**直接执行工具调用。Worker 自己的权限限制继续生效。
 
+## 定时任务
+
+可以在对话中提出定时要求，例如「每天早上 9 点整理 AI 新闻」或「30 分钟后检查构建状态」。Agent 会通过 `harness schedule` 创建任务。在自动审批和完全允许模式下，所有 `harness schedule` 命令（创建、查询、修改、暂停、恢复、删除和立即执行）都会直接执行；完全手动模式下变更操作需要确认。创建成功后会返回任务 ID、时区和下次执行时间。每个任务默认使用独立对话，执行结果、轨迹和产物都保存在该对话中。
+
+此前因旧规则而等待确认的定时任务操作，会在服务重启后按新的审批规则继续处理。完全手动模式下的操作仍会等待确认。
+
+在侧栏点击「定时任务」，可以创建、编辑、暂停、恢复和删除计划，也可以预览执行时间、立即执行或查看历史。手动执行不会改变定时计划或计入最多定时执行次数。删除计划会保留已生成的对话和运行记录。
+
+在飞书单聊中创建的计划默认将结果发送给发起人。在网页创建或编辑计划时，可以将「结果发送到」设为「飞书单聊」，并从飞书设置的允许名单中选择接收人。每次运行的最终回复、等待审批提示和已登记的输出文件会发送到所选单聊，运行轨迹仍保存在网页中。
+
+终端使用同样的命令管理计划。先按[命令行](#命令行)设置 `HARNESS_API_TOKEN`。
+
+```bash
+mini-harness schedule create --name '工作日报' --cron '0 9 * * 1-5' --timezone Asia/Shanghai --task '整理今天的工作日报'
+mini-harness schedule create --name '服务巡检' --every 30m --task '检查服务状态'
+mini-harness schedule create --name '稍后检查' --in 30m --task '检查构建是否完成'
+mini-harness schedule create --name '月末总结' --at '2026-12-31T18:00:00+08:00' --task '整理月度总结'
+mini-harness schedule create --name '飞书日报' --cron '0 9 * * *' --task '整理日报' --delivery feishu --recipient ou_example123
+mini-harness schedule list
+mini-harness schedule get SCHEDULE_ID
+mini-harness schedule update SCHEDULE_ID --cron '0 8 * * 1-5'
+mini-harness schedule run SCHEDULE_ID
+mini-harness schedule history SCHEDULE_ID
+mini-harness schedule pause SCHEDULE_ID
+mini-harness schedule resume SCHEDULE_ID
+mini-harness schedule delete SCHEDULE_ID
+```
+
+`--cron`、`--every`、`--at`、`--in` 四选一。Cron 使用分钟、小时、日、月、星期五个字段。间隔支持 `s`、`m`、`h`、`d`、`w`，循环任务最短间隔为 1 分钟。`--at` 需要 ISO 8601 时间及 UTC 偏移。默认时区是 `Asia/Shanghai`，可通过 `--timezone` 指定 IANA 时区。周期任务遇到夏令时跳过的本地时间时不会执行，时钟回拨时出现两次的时间会执行两次。网页创建一次性任务时，若所选本地时间出现两次，使用第一次。其他参数可通过 `mini-harness schedule create --help` 查看。
+
+到达时间后，服务会创建普通 Run 并按计划的审批模式执行。默认使用自动审批，Worker 离线、高风险操作待审批等情况沿用现有运行机制。若前一次 Run 仍在排队、运行、暂停或等待审批，本次会跳过并记录原因。暂停计划只影响后续触发，已创建的 Run 继续执行。
+
+定时器随 Harness Server 运行。服务停止、电脑休眠或进程退出期间无法准时触发，恢复后周期计划最多补执行最近一次，一次性计划可在计划时间后的 24 小时内补执行，超过后标记为过期。服务重启时已开始或排队的 Run 会按照现有机制暂停，需要手动恢复。macOS 本地版可在「设置 → 后台运行」中启用防止空闲休眠。
+
+飞书接收人需要在当前机器人的允许名单和应用可用范围内，上例中的 `ou_example123` 需替换为实际 Open ID。名单中只有一人时，终端可以省略 `--recipient`。如果飞书连接停用或发送失败，投递记录会保留并在连接或权限恢复后重试。网页的定时任务列表和执行记录会显示发送状态。更改接收人只影响之后创建的 Run，之前等待发送的结果仍绑定原接收人。
+
+原有由飞书单聊创建的计划会在升级后默认发送后续结果，历史 Run 不会补发。计划支持飞书单聊，暂不支持群聊投递。Agent 不能将计划的审批模式设置为完全允许。计划生成的 Run 不能再创建或触发其他计划。
+
 ## 上下文压缩
 
 模型上下文有限，长任务或延续旧会话时提示词可能超出模型窗口。Mini Harness 会自动压缩上下文并继续任务，而不是直接失败：

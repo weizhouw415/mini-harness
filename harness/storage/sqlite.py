@@ -185,11 +185,14 @@ class RunStore:
     def create(self, task: str, session_id: str | None, worker_id: str | None,
                approval_mode: ApprovalMode = "legacy", *, upload_ids: list[str] | None = None,
                worker_target: str | None = None, route_by_tool: bool = False, memory_input: str | None = None,
-               run_id: str | None = None, channel: SessionChannel = "web") -> dict:
+               run_id: str | None = None, channel: SessionChannel = "web",
+               db: sqlite3.Connection | None = None) -> dict:
         run_id = run_id or uuid4().hex
         upload_ids = upload_ids or []
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        own_connection = db is None
+        with (self.connect() if own_connection else nullcontext(db)) as db:
+            if own_connection:
+                db.execute("BEGIN IMMEDIATE")
             upload_bytes = 0
             if len(upload_ids) > MAX_UPLOADS:
                 raise Conflict("Attach at most 8 files to a run.")
@@ -234,7 +237,7 @@ class RunStore:
                            [(run_id, upload_id) for upload_id in upload_ids])
             if memory_input is not None:
                 db.execute("INSERT INTO memory_inputs(run_id, user_input) VALUES (?, ?)", (run_id, memory_input))
-        return self.get(run_id)
+            return self.get(run_id, db=db)
 
     def workspace_worker(self, workspace_id: str) -> str | None:
         with self.connect() as db:
@@ -249,8 +252,8 @@ class RunStore:
             if row["worker_id"] != worker_id:
                 raise Conflict("Workspace belongs to another worker.")
 
-    def get(self, run_id: str, *, include_files: bool = False) -> dict:
-        with self.connect() as db:
+    def get(self, run_id: str, *, include_files: bool = False, db: sqlite3.Connection | None = None) -> dict:
+        with (self.connect() if db is None else nullcontext(db)) as db:
             row = db.execute("""
                 SELECT r.*, s.channel FROM runs r JOIN sessions s ON r.session_id = s.id WHERE r.id = ?
             """, (run_id,)).fetchone()

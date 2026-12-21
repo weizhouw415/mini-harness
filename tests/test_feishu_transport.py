@@ -14,6 +14,33 @@ from harness.channels.feishu_transport import FeishuCardUnavailable, FeishuReply
 
 
 class FeishuTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_send_user_uses_open_id_and_stable_uuid(self):
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if request.url.path.endswith("/tenant_access_token/internal"):
+                return httpx.Response(200, json={"code": 0, "tenant_access_token": "t_test", "expire": 7200})
+            return httpx.Response(200, json={"code": 0, "data": {"message_id": "om_sent"}})
+
+        client_class = httpx.AsyncClient
+        with patch.object(feishu_transport.httpx, "AsyncClient", side_effect=lambda **kwargs: client_class(
+                transport=httpx.MockTransport(respond), **kwargs)):
+            transport = FeishuTransport("cli_test", "secret")
+            self.assertEqual(await transport.send_user("ou_test", "定时结果", "stable"), "om_sent")
+            await transport.send_user_resource("ou_test", "file-stable", "file_test")
+            with self.assertRaises(FeishuTransportError):
+                await transport.send_user("invalid", "结果", "stable")
+        self.assertEqual(len(requests), 3)
+        for request in requests[1:]:
+            self.assertEqual(request.url.path, "/open-apis/im/v1/messages")
+            self.assertEqual(request.url.params["receive_id_type"], "open_id")
+            self.assertEqual(request.headers["Authorization"], "Bearer t_test")
+        self.assertEqual(json.loads(requests[1].content), {
+            "receive_id": "ou_test", "uuid": "stable", "msg_type": "text", "content": '{"text": "定时结果"}',
+        })
+        self.assertEqual(json.loads(requests[2].content)["msg_type"], "file")
+
     async def test_download_uses_message_resource_endpoint_and_enforces_limit(self):
         def respond(request):
             if request.url.path.endswith("/tenant_access_token/internal"):

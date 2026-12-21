@@ -49,6 +49,8 @@ flowchart TD
 
 Agent 用 `harness browser` 操作网页，用 `harness computer` 操作本机桌面。浏览器与 Bash 共用任务工作区，Web 页面可以查看 Agent 打开的内置浏览器。Agent 可通过 `harness view` 检查产物，通过 `harness register` 交付文件。上下文超出模型窗口时自动压缩历史记录并继续任务，也可用 `harness compact` 主动触发。
 
+在对话中说明时间和任务，即可创建定时任务。计划也可以从侧栏和 `mini-harness schedule` 管理。 [定时任务使用说明](doc/usage.md#定时任务)
+
 ## 文档
 
 | 主题 | 内容 |

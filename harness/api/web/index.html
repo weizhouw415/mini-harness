@@ -8,11 +8,13 @@
   <link rel="stylesheet" href="/ui/style.css">
   <link rel="stylesheet" href="/ui/markdown.css">
   <link rel="stylesheet" href="/ui/settings.css">
+  <link rel="stylesheet" href="/ui/schedule.css">
   <script src="/ui/marked.umd.js" defer></script>
   <script src="/ui/purify.min.js" defer></script>
   <script src="/ui/markdown.js" defer></script>
   <script src="/ui/appearance.js" defer></script>
   <script src="/ui/app.js" defer></script>
+  <script src="/ui/schedule.js" defer></script>
 </head>
 <body>
   <aside id="sidebar" aria-label="对话侧栏">
@@ -21,6 +23,7 @@
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
       新建对话
     </button>
+    <button class="schedule-entry" id="open-schedules" type="button">◷ 定时任务</button>
     <nav id="history" aria-label="对话渠道">
       <details id="feishu-history-group">
         <summary class="history-label" id="feishu-history-label">飞书对话</summary>
@@ -144,6 +147,45 @@
       </button>
     </div>
   </main>
+  <dialog id="schedule-dialog" aria-labelledby="schedule-dialog-title">
+    <header class="schedule-header">
+      <div><h2 id="schedule-dialog-title">定时任务</h2><p>在指定时间运行任务，结果保存在对应的对话中。</p></div>
+      <button id="schedule-close" type="button" aria-label="关闭定时任务">×</button>
+    </header>
+    <p id="schedule-message" role="alert" hidden></p>
+    <section id="schedule-list-view">
+      <div class="schedule-toolbar"><span>所有定时任务</span><button id="schedule-new" class="primary" type="button">新建任务</button></div>
+      <div id="schedule-list" aria-live="polite"></div>
+    </section>
+    <form id="schedule-form" hidden>
+      <h3 id="schedule-form-title">新建任务</h3>
+      <label for="schedule-name">名称</label><input id="schedule-name" maxlength="256" required>
+      <label for="schedule-task">任务内容</label><textarea id="schedule-task" rows="4" maxlength="16000" required></textarea>
+      <div class="schedule-grid">
+        <div><label for="schedule-kind">执行频率</label><select id="schedule-kind">
+          <option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option>
+          <option value="interval">固定间隔</option><option value="once">指定时间执行一次</option>
+          <option value="delay">一段时间后执行一次</option><option value="cron">自定义 Cron</option>
+        </select></div>
+        <div><label for="schedule-zone">时区</label><input id="schedule-zone" value="Asia/Shanghai" required></div>
+        <div data-schedule-kinds="daily weekly monthly"><label for="schedule-time">时间</label><input id="schedule-time" type="time" value="09:00"></div>
+        <div data-schedule-kinds="weekly"><label for="schedule-weekday">星期</label><select id="schedule-weekday"><option value="1">周一</option><option value="2">周二</option><option value="3">周三</option><option value="4">周四</option><option value="5">周五</option><option value="6">周六</option><option value="0">周日</option></select></div>
+        <div data-schedule-kinds="monthly"><label for="schedule-day">日期</label><input id="schedule-day" type="number" min="1" max="31" value="1"></div>
+        <div data-schedule-kinds="once"><label for="schedule-at">执行时间</label><input id="schedule-at" type="datetime-local"></div>
+        <div data-schedule-kinds="interval delay"><label for="schedule-duration">时长</label><input id="schedule-duration" placeholder="例如 30m、2h、1d"></div>
+        <div data-schedule-kinds="cron"><label for="schedule-cron">Cron 表达式</label><input id="schedule-cron" placeholder="0 9 * * 1-5"></div>
+        <div><label for="schedule-approval">审批模式</label><select id="schedule-approval"><option value="auto">自动审批</option><option value="manual">完全手动</option><option value="allow">完全允许</option></select></div>
+        <div><label for="schedule-delivery">结果发送到</label><select id="schedule-delivery"><option value="web">网页对话</option><option value="feishu">飞书单聊</option></select></div>
+        <div id="schedule-recipient-field" hidden><label for="schedule-recipient">飞书接收人</label><select id="schedule-recipient"></select><p id="schedule-feishu-hint" class="schedule-hint"></p></div>
+        <div><label for="schedule-worker">指定 Worker（可选）</label><input id="schedule-worker" placeholder="自动选择"></div>
+        <div><label for="schedule-max">最多定时执行次数（可选）</label><input id="schedule-max" type="number" min="1" max="1000000"></div>
+      </div>
+      <p class="schedule-hint">定时执行需要服务保持运行。高风险操作仍需按所选模式审批。</p>
+      <p id="schedule-preview" class="schedule-preview" aria-live="polite"></p>
+      <div class="dialog-actions"><button id="schedule-form-back" type="button">返回</button><button id="schedule-preview-button" type="button">预览时间</button><button class="primary" type="submit">保存</button></div>
+    </form>
+    <section id="schedule-history-view" hidden><div class="schedule-toolbar"><h3 id="schedule-history-title">执行记录</h3><button id="schedule-history-back" type="button">返回</button></div><div id="schedule-history-list"></div></section>
+  </dialog>
   <div id="side-panel-scrim" aria-hidden="true" hidden></div>
   <aside id="workspace-panel" aria-labelledby="workspace-title" hidden>
     <header class="file-panel-toolbar">
