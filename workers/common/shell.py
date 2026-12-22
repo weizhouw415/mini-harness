@@ -76,6 +76,91 @@ async def run_shell(
     }
 
 
+def pid_alive(pid: int | None) -> bool:
+    """Return True if a POSIX/Windows process still exists (including root-owned ones)."""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return False
+    return False
+
+
+async def kill_process_group(pid: int | None, *, grace_seconds: float = 2.0) -> bool:
+    """Terminate a detached process group gracefully, then forcefully."""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "posix":
+        if not pid_alive(pid):
+            return False
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGTERM)
+        deadline = asyncio.get_running_loop().time() + grace_seconds
+        while asyncio.get_running_loop().time() < deadline:
+            if not pid_alive(pid):
+                return True
+            await asyncio.sleep(0.1)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGKILL)
+        return True
+    with contextlib.suppress(OSError, TimeoutError):
+        stop = await asyncio.create_subprocess_exec(
+            "taskkill.exe", "/T", "/F", "/PID", str(pid),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(stop.wait(), timeout=5)
+        return True
+    return False
+
+
+def read_log_tail(log_path: str | Path | None, *, max_lines: int = 200, max_bytes: int = 32 * 1024) -> str:
+    """Read the tail of a background task log file safely."""
+    if not log_path:
+        return ""
+    path = Path(log_path)
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            data = handle.read(max_bytes)
+    except OSError:
+        return ""
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if max_lines > 0 and len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    return "\n".join(lines)
+
+
+async def start_background_shell(
+    arguments: list[str],
+    *,
+    cwd: Path,
+    environment: dict[str, str],
+    log_path: Path,
+) -> asyncio.subprocess.Process:
+    """Launch a detached shell command whose stdio is redirected to log_path."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    process_options = (
+        {"start_new_session": True} if os.name == "posix"
+        else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    )
+    with log_path.open("ab") as log_file:
+        process = await asyncio.create_subprocess_exec(
+            *arguments, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+            stdout=log_file, stderr=subprocess.STDOUT, **process_options,
+        )
+    return process
+
+
 def windows_environment() -> dict[str, str]:
     names = {
         "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)",

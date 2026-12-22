@@ -95,6 +95,20 @@ class _Runtime:
     ) -> dict[str, Any]:
         if method == "worker.metadata":
             return await self._run_metadata()
+        if method in {"task.status", "task.logs", "task.kill"}:
+            task_id = params.get("task_id")
+            if not is_identifier(task_id):
+                raise ValueError("Invalid task ID")
+            handler = getattr(self.backend, method.replace(".", "_"), None)
+            if handler is None:
+                raise ValueError(f"Unsupported task operation: {method}")
+            if method == "task.status":
+                return await handler(task_id, pid=params.get("pid"), log_path=params.get("log_path"),
+                                     tail_lines=int(params.get("tail_lines", 100)))
+            if method == "task.logs":
+                return await handler(task_id, log_path=params.get("log_path"),
+                                     tail_lines=int(params.get("tail_lines", 200)))
+            return await handler(task_id, pid=params.get("pid"))
         run_id = params.get("run_id")
         if not is_identifier(run_id):
             raise ValueError("Invalid run ID")
@@ -153,6 +167,22 @@ class _Runtime:
                 raise ValueError("Call ID already handled. Check the run trace for its outcome.")
             if len(self.call_ids) >= MAX_CALLS_PER_RUN:
                 raise ValueError("Run exceeded the worker call limit")
+            if method == "task.start":
+                task_id = params.get("task_id")
+                command = params.get("command")
+                wait_seconds = float(params.get("wait_seconds", 0))
+                daemon = bool(params.get("daemon", False))
+                if not is_identifier(task_id) or not isinstance(command, str) or not command.strip():
+                    raise ValueError("Invalid task start parameters")
+                start_task = getattr(self.backend, "start_task", None)
+                if start_task is None:
+                    raise ValueError("Background tasks are unsupported on this worker")
+                self.call_ids.add(call_id)
+                return await start_task(
+                    run_id, task_id, command,
+                    wait_seconds=max(0.0, min(wait_seconds, MAX_BASH_TIMEOUT)),
+                    daemon=daemon, log_path=params.get("log_path"),
+                )
             if method == "bash.execute":
                 command = params.get("command")
                 timeout = params.get("timeout")

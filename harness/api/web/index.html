@@ -9,12 +9,14 @@
   <link rel="stylesheet" href="/ui/markdown.css">
   <link rel="stylesheet" href="/ui/settings.css">
   <link rel="stylesheet" href="/ui/schedule.css">
+  <link rel="stylesheet" href="/ui/tasks.css">
   <script src="/ui/marked.umd.js" defer></script>
   <script src="/ui/purify.min.js" defer></script>
   <script src="/ui/markdown.js" defer></script>
   <script src="/ui/appearance.js" defer></script>
   <script src="/ui/app.js" defer></script>
   <script src="/ui/schedule.js" defer></script>
+  <script src="/ui/tasks.js" defer></script>
 </head>
 <body>
   <aside id="sidebar" aria-label="对话侧栏">
@@ -24,6 +26,7 @@
       新建对话
     </button>
     <button class="schedule-entry" id="open-schedules" type="button">◷ 定时任务</button>
+    <button class="schedule-entry" id="open-tasks" type="button">⚙ 后台任务<span class="tasks-badge" id="tasks-badge" hidden></span></button>
     <nav id="history" aria-label="对话渠道">
       <details id="feishu-history-group">
         <summary class="history-label" id="feishu-history-label">飞书对话</summary>
@@ -365,6 +368,33 @@
         <p id="settings-status" role="status" aria-live="polite" hidden></p>
       </div>
     </div>
+  </dialog>
+  <dialog id="tasks-dialog" aria-labelledby="tasks-title">
+    <div class="tasks-header">
+      <div>
+        <h2 id="tasks-title">后台任务</h2>
+        <p>查看运行中的命令、常驻服务日志，或手动终止任务。</p>
+      </div>
+      <button id="tasks-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <p id="tasks-message" role="alert" hidden></p>
+    <section id="tasks-list-view">
+      <div class="tasks-toolbar">
+        <h3>任务列表</h3>
+        <button id="tasks-refresh" type="button">刷新</button>
+      </div>
+      <div id="tasks-list"></div>
+    </section>
+    <section id="tasks-log-view" hidden>
+      <div class="tasks-toolbar">
+        <h3 id="tasks-log-title">任务日志</h3>
+        <div>
+          <button id="tasks-log-refresh" type="button">刷新</button>
+          <button id="tasks-log-back" type="button">返回列表</button>
+        </div>
+      </div>
+      <pre id="tasks-log-output"></pre>
+    </section>
   </dialog>
 </body>
 </html>

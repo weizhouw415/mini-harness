@@ -27,6 +27,7 @@ from harness.execution.router import (
 )
 from harness.memory.commands import is_memory_command, run_memory_command
 from harness.scheduler.commands import MUTATIONS, is_schedule_command, parse_command, run_schedule_command
+from harness.tasks.commands import is_task_command, run_task_command
 from harness.memory.history import references_history
 from harness.memory.working import working_checkpoint
 from harness.storage.sqlite import RunStore
@@ -48,6 +49,7 @@ class Agent:
         self.capability_config = capability_config
         self.memory_store, self.memory_config = memory_store, memory_config
         self.schedule_service = None
+        self.task_service = None
         self.tasks: dict[str, asyncio.Task] = {}
 
     def schedule(self, run_id: str):
@@ -519,6 +521,14 @@ class Agent:
                 result = run_compact_command(args["command"], run, self.store)
                 self._result(run_id, call, result, tool=tool)
                 continue
+            if event.get("task_command"):
+                self.store.event(run_id, "tool_call", event)
+                if self.task_service is None:
+                    result = {"exit_code": 1, "stdout": "", "stderr": "Background tasks are unavailable."}
+                else:
+                    result = await run_task_command(self.task_service, args["command"], run)
+                self._result(run_id, call, result, tool=tool)
+                continue
             if approvals.get(call_id) is False:
                 self._result(run_id, call, {"error": "The operator declined this action."}, tool=tool)
                 continue
@@ -561,7 +571,22 @@ class Agent:
                     help_text = BROWSER_HELP if event["help"] == "browser" else COMPUTER_HELP
                     result = {"exit_code": 0, "stdout": help_text, "stderr": ""}
                 elif tool == "bash":
-                    if cli_capabilities and not all(cli_capabilities.values()):
+                    if (args.get("daemon") or "wait_seconds" in args) and self.task_service is not None:
+                        task_id = self.task_service.new_task_id()
+                        daemon = bool(args.get("daemon", False))
+                        wait_seconds = 0 if daemon else int(args.get("wait_seconds", 0))
+                        result = await self.workers.start_task(
+                            worker_id, run_id, call_id, task_id, args["command"],
+                            wait_seconds=wait_seconds, daemon=daemon,
+                        )
+                        if result.get("status") == "running":
+                            self.task_service.record(
+                                task_id=task_id, session_id=run["session_id"], run_id=run_id,
+                                worker_id=worker_id, command=args["command"],
+                                pid=result.get("pid"), log_path=result.get("log_path"),
+                                is_daemon=daemon, status="running",
+                            )
+                    elif cli_capabilities and not all(cli_capabilities.values()):
                         result = await self.workers.bash(worker_id, run_id, call_id, args["command"], args["timeout"],
                                                          cli_capabilities=cli_capabilities)
                     else:
@@ -602,6 +627,9 @@ class Agent:
             return event
         if is_compact_command(args["command"]):
             event["compact_command"] = True
+            return event
+        if is_task_command(args["command"]):
+            event["task_command"] = True
             return event
         command = parse_computer_command(args["command"])
         if command is None:
@@ -651,11 +679,21 @@ class Agent:
             command = args.get("command")
             timeout_limit = min(self.settings.max_tool_seconds, MAX_BASH_TIMEOUT)
             timeout = args.get("timeout", min(DEFAULT_BASH_TIMEOUT, timeout_limit))
-            if set(args) - {"command", "timeout"} or not isinstance(command, str) or not command.strip():
-                raise ValueError("bash requires a nonempty command string and optional timeout.")
+            if set(args) - {"command", "timeout", "wait_seconds", "daemon"} or not isinstance(command, str) or not command.strip():
+                raise ValueError("bash requires a nonempty command string and optional timeout, wait_seconds, or daemon.")
             if type(timeout) is not int or not 1 <= timeout <= timeout_limit:
                 raise ValueError(f"bash timeout must be 1–{timeout_limit} seconds.")
-            return {"command": command, "timeout": timeout}
+            normalized = {"command": command, "timeout": timeout}
+            if "wait_seconds" in args:
+                wait_seconds = args["wait_seconds"]
+                if type(wait_seconds) is not int or not 0 <= wait_seconds <= timeout_limit:
+                    raise ValueError(f"bash wait_seconds must be 0–{timeout_limit} seconds.")
+                normalized["wait_seconds"] = wait_seconds
+            if "daemon" in args:
+                if type(args["daemon"]) is not bool:
+                    raise ValueError("bash daemon must be a boolean.")
+                normalized["daemon"] = args["daemon"]
+            return normalized
         if call["name"] != "computer_use":
             raise ValueError("Unknown tool.")
         return self._validate_computer(args)

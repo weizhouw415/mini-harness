@@ -13,6 +13,7 @@ from harness.execution.protocol import MAX_BASH_TIMEOUT
 from harness.memory.commands import MEMORY_GUIDANCE
 from harness.memory.history import references_history
 from harness.scheduler.commands import SCHEDULE_GUIDANCE
+from harness.tasks.commands import TASK_GUIDANCE
 
 DEFAULT_BASH_TIMEOUT = 120
 
@@ -48,6 +49,10 @@ def build_tools(cli_capabilities: dict | None = None, *, image_input_supported: 
         "timeout": {"type": "integer", "minimum": 1, "maximum": timeout_limit,
                     "default": min(DEFAULT_BASH_TIMEOUT, timeout_limit),
                     "description": "Maximum time to allow the command, in seconds."},
+        "wait_seconds": {"type": "integer", "minimum": 0, "maximum": timeout_limit,
+                         "description": "Wait up to this many seconds; if still running, detach to background and return a task_id (auto-notifies on exit)."},
+        "daemon": {"type": "boolean", "default": False,
+                   "description": "Run as a persistent background service (survives restarts) and return immediately with a task_id."},
     }, ["command"])]
 
 
@@ -168,7 +173,7 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         return not any(re.search(pattern, text, re.IGNORECASE) for pattern in disabled_patterns)
 
-    system = [SYSTEM, COMPACT_GUIDANCE, SCHEDULE_GUIDANCE]
+    system = [SYSTEM, COMPACT_GUIDANCE, SCHEDULE_GUIDANCE, TASK_GUIDANCE]
     if image_unavailable:
         system.append(TEXT_ONLY_GUIDANCE)
     if memory_enabled:

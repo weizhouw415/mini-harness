@@ -533,6 +533,31 @@ class WorkerManager:
             timeout + 15,
         )
 
+    async def start_task(
+        self, worker_id: str, run_id: str, call_id: str, task_id: str, command: str, *,
+        wait_seconds: int = 0, daemon: bool = False, log_path: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._get_worker(worker_id, run_id).request(
+            call_id, "task.start",
+            {"run_id": run_id, "task_id": task_id, "command": command,
+             "wait_seconds": wait_seconds, "daemon": daemon,
+             **({"log_path": log_path} if log_path else {})},
+            wait_seconds + 30,
+        )
+
+    async def task_rpc(self, worker_id: str | None, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        """Send a lock-free task RPC to the specified worker (or any connected cloud worker)."""
+        worker = self._workers.get(worker_id) if worker_id else None
+        if worker is None:
+            candidates = [w for w in self._workers.values() if self._matches_target(w.capabilities, "browser")]
+            worker = candidates[0] if candidates else None
+        if worker is None:
+            return None
+        try:
+            return await worker.request(secrets.token_hex(16), method, params, 15)
+        except (WorkerDisconnected, WorkerCallError, ValueError):
+            return None
+
     async def computer(
         self, worker_id: str, run_id: str, call_id: str, action: dict[str, Any]
     ) -> dict[str, Any]:
