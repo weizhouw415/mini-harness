@@ -21,8 +21,7 @@ def execution_context(workers: list[dict], run: dict, bound: dict, *, computer_u
         state = "not connected" if not matches else (
             "connected" if any(not row.get("run_id") or row.get("run_id") == run.get("id") for row in matches)
             else "busy")
-        return {"status": state, "operating_system": next(iter(systems)) if len(systems) == 1 else "unknown",
-                "binding": "bound" if selected else "not yet bound"}
+        return {"status": state, "operating_system": next(iter(systems)) if len(systems) == 1 else "unknown"}
 
     result = {"bash_and_browser": describe("bash")}
     result["bash_and_browser"]["note"] = (

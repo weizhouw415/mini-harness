@@ -66,3 +66,52 @@ class SkillReviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["base_content"], original)
             self.assertEqual(result["files"]["references/details.md"],
                              {"content": "new reference", "base_content": "original reference"})
+
+    async def test_plain_text_protocol_handles_raw_quotes_and_scripts(self):
+        script = '#!/bin/bash\necho "hello \\$world"\nprintf \'%s\\n\' "ok"\n'
+        document = (
+            "---\nname: raw-demo\ndescription: Demo with raw markdown\n---\n"
+            "# Steps\n```bash\necho \"quoted\" && ls\n```\n"
+        )
+        response = (
+            "ACTION: create\n"
+            "NAME: raw-demo\n"
+            "<<<FILE: SKILL.md>>>\n"
+            f"{document}\n"
+            "<<<FILE: scripts/run.sh>>>\n"
+            f"{script}\n"
+            "<<<END_SKILL_REVIEW>>>"
+        )
+        async def complete(messages, tools):
+            return {"content": response}
+        result = await review_skills({"status": "completed"}, [], complete)
+        self.assertEqual(result["status"], "proposed")
+        self.assertEqual(result["action"], "create")
+        self.assertEqual(result["name"], "raw-demo")
+        self.assertEqual(result["content"], document)
+        self.assertEqual(result["files"]["scripts/run.sh"]["content"], script)
+
+    async def test_plain_text_skip_and_truncation_retry(self):
+        calls = 0
+        async def complete(messages, tools):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"content": "ACTION: skip\nREASON: truncated before end marker"}
+            self.assertIn("truncated", messages[-1]["content"].lower())
+            return {"content": "ACTION: skip\nREASON: One-off task\n<<<END_SKILL_REVIEW>>>"}
+        result = await review_skills({"status": "completed"}, [], complete)
+        self.assertEqual(calls, 2)
+        self.assertEqual(result, {"status": "skipped", "reason": "One-off task"})
+
+    async def test_legacy_unterminated_json_retries_and_recovers(self):
+        calls = 0
+        async def complete(messages, tools):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"content": '{"action":"update","name":"demo","content":"unterminated'}
+            return {"content": "ACTION: skip\nREASON: Recovered\n<<<END_SKILL_REVIEW>>>"}
+        result = await review_skills({"status": "completed"}, [], complete)
+        self.assertEqual(calls, 2)
+        self.assertEqual(result, {"status": "skipped", "reason": "Recovered"})

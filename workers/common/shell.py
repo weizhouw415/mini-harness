@@ -22,7 +22,7 @@ async def _read_output(stream: asyncio.StreamReader) -> tuple[str, bool]:
 
 async def _stop_process(process: asyncio.subprocess.Process) -> None:
     if os.name == "posix":
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)
     elif process.returncode is None:
         with contextlib.suppress(OSError, TimeoutError):
@@ -64,7 +64,8 @@ async def run_shell(
             _, stdout, stderr = await asyncio.wait_for(asyncio.shield(done), 5)
             exit_code = None
     finally:
-        await _stop_process(process)
+        if timed_out or process.returncode is None:
+            await _stop_process(process)
         if not done.done():
             done.cancel()
             with contextlib.suppress(asyncio.CancelledError):

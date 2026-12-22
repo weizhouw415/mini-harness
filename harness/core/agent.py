@@ -273,6 +273,10 @@ class Agent:
                 skill_profiles = worker.skill_profiles
                 skill_directory = worker.skill_directory
                 capabilities = worker.capabilities
+            elif routed_workers is not None and not worker_id:
+                preview = getattr(self.workers, "preview_run_metadata", None)
+                if callable(preview):
+                    skill_profiles, skill_directory = await preview("browser")
             environment = None
             list_workers = getattr(self.workers, "list_workers", None)
             if routed_workers is not None and callable(list_workers):

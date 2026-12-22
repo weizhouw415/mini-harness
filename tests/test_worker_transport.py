@@ -145,7 +145,9 @@ class WorkerRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([params["command"] for method, params in browser_calls if method == "bash.execute"], ["pwd"])
         self.assertEqual([params["action"]["target"] for method, params in desktop_calls if method == "computer.cli"],
                          ["desktop"])
-        self.assertNotEqual(browser_calls[0][1]["workspace_id"], desktop_calls[0][1]["workspace_id"])
+        browser_open = next(params for method, params in browser_calls if method == "run.open")
+        desktop_open = next(params for method, params in desktop_calls if method == "run.open")
+        self.assertNotEqual(browser_open["workspace_id"], desktop_open["workspace_id"])
 
     async def test_targeted_page_runs_can_generate_concurrently(self):
         self.connect("desktop", "macos-desktop")

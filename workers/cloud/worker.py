@@ -91,7 +91,12 @@ class WorkerBackend:
                 raise ValueError("Run is closed")
             safe = is_safe_bash(command)
             options = ["--noprofile", "--norc"] + (["-p"] if safe else [])
-            environment = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(run.path),
+            default_path = (
+                "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin"
+                if sys.platform == "darwin"
+                else "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            )
+            environment = {"PATH": default_path, "HOME": str(run.path),
                            "TMPDIR": str(run.path), "LANG": "C.UTF-8"}
             if safe:
                 command = "PATH=/usr/bin:/bin\n" + command
