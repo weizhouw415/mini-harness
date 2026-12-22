@@ -12,7 +12,10 @@ from workers.common.browser import BROWSER_ACTIONS, BrowserController, BrowserSe
 from workers.common.computer_cli import run_computer_cli
 from workers.common.config import env_flag
 from workers.common.filesystem import session_workspace
-from workers.common.shell import host_bash_path, run_shell, windows_bash_arguments, windows_environment
+from workers.common.shell import (
+    host_bash_path, kill_process_group, pid_alive, read_log_tail, run_shell,
+    start_background_shell, windows_bash_arguments, windows_environment,
+)
 
 
 @dataclass
@@ -29,6 +32,7 @@ class WorkerBackend:
             workspace_root or os.getenv("MINI_WORKER_WORKSPACE_ROOT") or runtime_home() / "browser-workspaces"
         ).expanduser().resolve()
         self._runs: dict[str, Run] = {}
+        self._tasks: dict[str, tuple[asyncio.subprocess.Process, Path]] = {}
         self._browser = BrowserController(
             executable_path or os.getenv("MINI_CLOUD_BROWSER_EXECUTABLE"),
             chromium_sandbox=env_flag("MINI_CLOUD_CHROMIUM_SANDBOX"),
@@ -82,6 +86,89 @@ class WorkerBackend:
             return arguments, environment, command
         # Git Bash translates Windows-style HOME and TMPDIR paths itself.
         return await windows_bash_arguments(path, options, environment=environment), environment, command
+
+    def _bash_env(self, run: Run, *, safe: bool = False) -> tuple[list[str], dict[str, str]]:
+        options = ["--noprofile", "--norc"] + (["-p"] if safe else [])
+        default_path = (
+            "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin"
+            if sys.platform == "darwin"
+            else "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        )
+        environment = {"PATH": default_path, "HOME": str(run.path),
+                       "TMPDIR": str(run.path), "LANG": "C.UTF-8"}
+        return ["/bin/bash", *options], environment
+
+    async def start_task(self, run_id: str, task_id: str, command: str, *,
+                         wait_seconds: float = 0, daemon: bool = False, log_path: str | None = None) -> dict:
+        run = self._get_run(run_id)
+        async with run.lock:
+            if run.closed:
+                raise ValueError("Run is closed")
+            safe = is_safe_bash(command)
+            arguments, environment = self._bash_env(run, safe=safe)
+            if safe:
+                command = "PATH=/usr/bin:/bin\n" + command
+            if sys.platform == "win32":
+                options = ["--noprofile", "--norc"] + (["-p"] if safe else [])
+                arguments, environment, command = await self._windows_bash(run.path, options, environment, command)
+            target_log = Path(log_path) if log_path else (run.path / ".harness-tasks" / f"{task_id}.log")
+            process = await start_background_shell(
+                [*arguments, "-c", command], cwd=run.path, environment=environment, log_path=target_log,
+            )
+            self._tasks[task_id] = (process, target_log)
+        if not daemon and wait_seconds > 0:
+            try:
+                exit_code = await asyncio.wait_for(process.wait(), timeout=wait_seconds)
+                self._tasks.pop(task_id, None)
+                return {
+                    "status": "exited", "task_id": task_id, "pid": process.pid,
+                    "exit_code": exit_code, "log_path": str(target_log),
+                    "stdout": read_log_tail(target_log, max_lines=500),
+                    "stderr": "", "timed_out": False, "truncated": False,
+                }
+            except TimeoutError:
+                pass
+        return {
+            "status": "running", "task_id": task_id, "pid": process.pid,
+            "daemon": bool(daemon), "log_path": str(target_log),
+            "stdout": read_log_tail(target_log, max_lines=50),
+        }
+
+    async def task_status(self, task_id: str, *, pid: int | None = None,
+                          log_path: str | None = None, tail_lines: int = 100) -> dict:
+        entry = self._tasks.get(task_id)
+        if entry is not None:
+            process, stored_log = entry
+            log_file = log_path or str(stored_log)
+            if process.returncode is not None:
+                self._tasks.pop(task_id, None)
+                return {
+                    "status": "exited", "task_id": task_id, "pid": process.pid,
+                    "exit_code": process.returncode, "log_path": log_file,
+                    "output": read_log_tail(log_file, max_lines=tail_lines),
+                }
+            return {
+                "status": "running", "task_id": task_id, "pid": process.pid,
+                "exit_code": None, "log_path": log_file,
+                "output": read_log_tail(log_file, max_lines=tail_lines),
+            }
+        alive = pid_alive(pid)
+        return {
+            "status": "running" if alive else "exited",
+            "task_id": task_id, "pid": pid, "exit_code": None,
+            "log_path": log_path, "output": read_log_tail(log_path, max_lines=tail_lines),
+        }
+
+    async def task_logs(self, task_id: str, *, log_path: str | None = None, tail_lines: int = 200) -> dict:
+        entry = self._tasks.get(task_id)
+        stored_log = str(entry[1]) if entry is not None else log_path
+        return {"task_id": task_id, "log_path": stored_log, "output": read_log_tail(stored_log, max_lines=tail_lines)}
+
+    async def task_kill(self, task_id: str, *, pid: int | None = None) -> dict:
+        entry = self._tasks.pop(task_id, None)
+        target_pid = entry[0].pid if entry is not None else pid
+        killed = await kill_process_group(target_pid)
+        return {"task_id": task_id, "pid": target_pid, "status": "killed" if killed else "exited"}
 
     async def bash(self, run_id: str, command: str, timeout: float, *,
                    cli_capabilities: dict[str, bool] | None = None) -> dict:

@@ -35,6 +35,8 @@ from harness.skills.jobs import SkillReviewJobs
 from harness.scheduler.jobs import ScheduleJobs
 from harness.scheduler.service import ScheduleService
 from harness.scheduler.triggers import ScheduleError
+from harness.tasks.jobs import BackgroundTaskJobs
+from harness.tasks.service import BackgroundTaskService
 
 
 class RunRequest(BaseModel):
@@ -177,6 +179,9 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     schedules = ScheduleService(store, agent)
     schedule_jobs = ScheduleJobs(schedules)
     agent.schedule_service = schedules
+    task_service = BackgroundTaskService(store, workers, agent)
+    task_jobs = BackgroundTaskJobs(task_service)
+    agent.task_service = task_service
 
     def start(task: str, session_id: str | None, worker_id: str | None,
               approval_mode: Literal["manual", "auto", "allow", "legacy"] = "legacy",
@@ -237,6 +242,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         memory_jobs.start()
         skill_jobs.start()
         schedule_jobs.start()
+        await task_service.reconcile_on_startup()
+        task_jobs.start()
         feishu.start()
         try:
             if keep_awake.enabled:
@@ -249,6 +256,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             keep_awake.stop()
             await feishu_registration.stop()
             await feishu.stop()
+            await task_jobs.stop()
             await schedule_jobs.stop()
             await skill_jobs.stop()
             await memory_jobs.stop()
@@ -258,6 +266,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     app.state.store, app.state.workers = store, workers
     app.state.schedules = schedules
     app.state.schedule_jobs = schedule_jobs
+    app.state.tasks = task_service
+    app.state.task_jobs = task_jobs
     app.state.feishu = feishu
 
     async def authorize(authorization: str = Header(default="")):
@@ -325,6 +335,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         "app.js": "text/javascript",
         "schedule.js": "text/javascript",
         "schedule.css": "text/css",
+        "tasks.js": "text/javascript",
+        "tasks.css": "text/css",
         "appearance.js": "text/javascript",
         "style.css": "text/css",
         "settings.css": "text/css",
@@ -716,6 +728,26 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     @app.delete("/v1/schedules/{schedule_id}", dependencies=control)
     async def delete_schedule(schedule_id: str):
         return schedules.change_status(schedule_id, "delete")
+
+    @app.get("/v1/tasks", dependencies=control)
+    async def list_background_tasks(
+        session_id: str | None = None,
+        status: Literal["running", "completed", "failed", "killed"] | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        return task_service.list(session_id=session_id, status=status, limit=limit)
+
+    @app.get("/v1/tasks/{task_id}", dependencies=control)
+    async def get_background_task(task_id: str):
+        return task_service.get(task_id)
+
+    @app.get("/v1/tasks/{task_id}/logs", dependencies=control)
+    async def get_background_task_logs(task_id: str, tail: int = Query(default=200, ge=1, le=2000)):
+        return await task_service.logs(task_id, tail=tail)
+
+    @app.post("/v1/tasks/{task_id}/kill", dependencies=control)
+    async def kill_background_task(task_id: str):
+        return await task_service.kill(task_id)
 
     @app.get("/v1/runs", dependencies=control)
     async def list_runs():
