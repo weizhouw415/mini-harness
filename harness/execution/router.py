@@ -486,6 +486,22 @@ class WorkerManager:
         self._set_metadata(worker, metadata)
         return worker
 
+    async def preview_run_metadata(self, target: str = "browser") -> tuple[list[dict[str, str]], str]:
+        """Read skill metadata from a matching connected worker without reserving it."""
+        candidates = [
+            worker for worker in self._workers.values()
+            if self._matches_target(worker.capabilities, target)
+        ]
+        if not candidates:
+            return [], ""
+        worker = next((item for item in candidates if item.worker_id not in self._reservations), candidates[0])
+        try:
+            metadata = await worker.request(secrets.token_hex(16), "worker.metadata", {}, 15)
+        except (WorkerDisconnected, WorkerCallError, ValueError):
+            return list(worker.skill_profiles), worker.skill_directory
+        self._set_metadata(worker, metadata)
+        return list(worker.skill_profiles), worker.skill_directory
+
     @staticmethod
     def _validate_run(run_id: str, workspace_id: str) -> None:
         if not is_identifier(run_id) or not is_identifier(workspace_id):

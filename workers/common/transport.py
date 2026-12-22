@@ -93,6 +93,8 @@ class _Runtime:
     async def execute(
         self, call_id: str, method: str, params: dict[str, Any]
     ) -> dict[str, Any]:
+        if method == "worker.metadata":
+            return await self._run_metadata()
         run_id = params.get("run_id")
         if not is_identifier(run_id):
             raise ValueError("Invalid run ID")

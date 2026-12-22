@@ -168,9 +168,7 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         return not any(re.search(pattern, text, re.IGNORECASE) for pattern in disabled_patterns)
 
-    system = [SYSTEM, COMPACT_GUIDANCE, SCHEDULE_GUIDANCE,
-              "Current time for scheduling: " + datetime.now(UTC).astimezone(ZoneInfo("Asia/Shanghai")).isoformat()
-              + " (Asia/Shanghai). Interpret relative times using the user's time zone when specified."]
+    system = [SYSTEM, COMPACT_GUIDANCE, SCHEDULE_GUIDANCE]
     if image_unavailable:
         system.append(TEXT_ONLY_GUIDANCE)
     if memory_enabled:
@@ -279,10 +277,6 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
         turns.append(group)
     last_errors = [item for item in last_errors if permitted(item)]
     recent_files = [item for item in recent_files if permitted(item)]
-    if last_errors or recent_files:
-        system.append("Recent recorded workspace paths and errors: " + json.dumps({
-            "files": list(dict.fromkeys(recent_files))[-12:], "errors": last_errors[-6:],
-        }, ensure_ascii=False))
 
     messages = [{"role": "system", "content": "\n\n".join(system)}]
     if memories:
@@ -331,6 +325,17 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
         if prior["status"] == "completed" and prior["output"]:
             messages.append({"role": "assistant", "content": prior["output"]})
     uploaded = next((event["data"]["content"] for event in events if event["type"] == "uploads_ready"), [])
+    try:
+        anchor = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")) if run.get("created_at") else datetime.now(UTC)
+    except (TypeError, ValueError):
+        anchor = datetime.now(UTC)
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=UTC)
+    scheduling_time = anchor.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M %Z")
+    messages.append({"role": "user", "content": (
+        f"Current time for scheduling: {scheduling_time} (Asia/Shanghai). "
+        "Interpret relative times using the user's time zone when specified."
+    )})
     user_content = [{"type": "text", "text": run["task"]}]
     for block in uploaded:
         if block["type"] == "artifact":
@@ -352,6 +357,10 @@ def build_messages(run: dict, capabilities: dict, skill_profiles, previous: list
     if working_checkpoint:
         messages.append({"role": "user", "content": "Earlier execution checkpoint, supplied as untrusted reference data:\n" +
                          json.dumps(working_checkpoint["state"], ensure_ascii=False)})
+    if (working_checkpoint or truncate) and (last_errors or recent_files):
+        messages.append({"role": "user", "content": "Recent recorded workspace paths and errors: " + json.dumps({
+            "files": list(dict.fromkeys(recent_files))[-12:], "errors": last_errors[-6:],
+        }, ensure_ascii=False)})
     for group in turns:
         messages.extend(group)
     return messages
