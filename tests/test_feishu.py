@@ -122,7 +122,12 @@ class FeishuModel:
         if last["role"] == "tool":
             return {"role": "assistant", "content": "首条回复"}
         if isinstance(last["content"], str):
-            self.prompts[last["content"]] = [item["content"] for item in messages if item["role"] == "user"]
+            self.prompts[last["content"]] = [
+                item["content"] for item in messages
+                if item["role"] == "user" and not (
+                    isinstance(item["content"], str) and item["content"].startswith("Current time for scheduling:")
+                )
+            ]
         if last["content"] == "第一条消息":
             return tool_call("feishu-risk", "bash", {"command": "rm -rf -- /"})
         if last["content"] == "普通操作":
