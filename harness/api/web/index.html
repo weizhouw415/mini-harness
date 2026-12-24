@@ -74,7 +74,6 @@
         <h1>今天想完成什么？</h1>
       </div>
       <div id="conversation-loading" class="turn-progress" data-state="loading" role="status" hidden>
-        <span class="activity-indicator" aria-hidden="true"><span></span><span></span><span></span></span>
         <div class="activity-copy"><strong class="activity-title">正在读取对话</strong></div>
       </div>
       <div id="run" hidden>
@@ -132,6 +131,9 @@
             </select>
           </label>
         </div>
+        <button class="send" data-action="cancel" type="button" aria-label="停止运行" title="停止运行" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>
+        </button>
         <button class="send" id="send" type="submit" aria-label="发送消息">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
         </button>
