@@ -24,7 +24,7 @@
   function paint(time) {
     const dark = root.dataset.theme === "dark";
     ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = dark ? "#d7e9ff" : "#84add2";
+    ctx.fillStyle = dark ? "#d7e9ff" : "#a79ce8";
     for (const flake of flakes) {
       const y = (flake.y + time * flake.speed) % height;
       const x = flake.x + Math.sin(time * 0.85 + flake.x) * 7;

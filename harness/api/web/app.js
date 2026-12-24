@@ -210,6 +210,8 @@ function setText(node, content) {
 function updateSendControl() {
   const pending = Boolean(pendingSubmission());
   const button = $("send");
+  const stopping = active.has(run?.status);
+  button.hidden = stopping;
   button.disabled = conversation.channel === "feishu" ||
     !($("task").value.trim() || conversation.files.length) || pending ||
     (!conversation.key.startsWith("draft/") && !run) || active.has(run?.status) || Boolean(pendingAction());
@@ -262,11 +264,11 @@ function showRunControls() {
   $("approval-mode").setAttribute("aria-busy", String(changingApprovalMode));
   for (const button of actionButtons) {
     if (button.dataset.action === "resume") button.hidden = run?.status !== "paused";
-    if (button.dataset.action === "cancel") button.hidden = !active.has(run?.status);
+    if (button.dataset.action === "cancel") button.hidden = !active.has(run?.status) || (button.closest("#composer") ? isFeishu : !isFeishu);
     button.disabled = Boolean(currentAction) || (changingApprovalMode && ["allow", "deny"].includes(button.dataset.action));
     button.setAttribute("aria-busy", String(currentAction === button.dataset.action));
   }
-  $("run").querySelector(".run-actions").hidden = !active.has(run?.status);
+  $("run").querySelector(".run-actions").hidden = run?.status !== "paused" && !(isFeishu && active.has(run?.status));
   updateSendControl();
 }
 
@@ -767,7 +769,7 @@ const traceIcons = {
   activity: "M3 12h4l3-7 4 14 3-7h4",
   chevron: "m9 18 6-6-6-6",
   screen: "M4 4h16a1 1 0 0 1 1 1v11H3V5a1 1 0 0 1 1-1ZM3 16v1a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-1M8 21h8m-4-3v3",
-  terminal: "m5 7 5 5-5 5m8 0h6",
+  terminal: "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 5 3 3-3 3m6 0h4",
   message: "M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.8-3.6A7.5 7.5 0 1 1 20 11.5Z",
   file: "M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10ZM13 3v7h7m-11 5h6m-6 3h6",
   folder: "M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z",
@@ -832,17 +834,20 @@ function refreshTraceStep(step, status) {
   const action = Object.hasOwn(traceActions, args.action) ? traceActions[args.action] : "操作电脑";
   const target = computerTargetName(args);
   const computerTitle = target ? target + " · " + action : action;
-  step.title.textContent = step.tool === "bash" ? "执行命令" : guiTools.has(step.tool) ? computerTitle : step.tool || "工具操作";
+  step.title.textContent = step.tool === "bash" ? (tone === "working" ? "正在运行" : step.started ? "已运行" : "请求运行") : guiTools.has(step.tool) ? computerTitle : step.tool || "工具操作";
   step.caption.textContent = result.error || args.command || args.url || args.path || args.key || args.selector
     || result.title || result.url || result.path || "";
   step.caption.hidden = !step.caption.textContent;
   step.state.textContent = label;
   step.state.dataset.tone = tone;
+  step.state.hidden = tone === "success" || tone === "working";
+  step.details.dataset.tone = tone;
+  step.caption.title = step.caption.textContent;
 }
 
 function loadTraceScreenshot(view, step, id) {
   const name = step.result?.artifact;
-  if (!view.trace.open || !step.details.open || typeof name !== "string" || step.screenshot.dataset.loaded) return;
+  if (!step.details.closest(".trace")?.open || !step.details.open || typeof name !== "string" || step.screenshot.dataset.loaded) return;
   step.screenshot.dataset.loaded = "true";
   step.screenshot.replaceChildren(element("p", "读取截图…", "trace-note"));
   void showScreenshot(step.screenshot, name, id);
@@ -879,7 +884,7 @@ function createTraceStep(view, data, event, id) {
   detail.append(traceTimeLabel(event.created_at), approval, fields, screenshot);
   details.append(summary, detail);
   const step = { details, tool: data.tool, title, caption, state, approval, fields: { command, args, result }, screenshot };
-  summary.addEventListener("click", () => { view.tracePreference = true; });
+
   details.addEventListener("toggle", () => loadTraceScreenshot(view, step, id));
   view.timeline.append(details);
   return step;
@@ -965,24 +970,21 @@ function showRawEvents(view) {
   view.logRendered = view.eventLog.length;
 }
 
-function createReasoning(view, generation) {
+function createReasoning(view) {
   const entry = element("details", undefined, "trace-reasoning");
   const summary = element("summary", undefined, "trace-step-summary");
   const symbol = element("span", undefined, "trace-step-symbol");
   symbol.append(traceIcon("activity"));
   const label = element("span", undefined, "trace-step-text");
   const title = element("span", "思考过程", "trace-step-title");
-  const preview = element("span", undefined, "trace-step-caption");
-  label.append(title, preview);
-  const timestamp = traceTimeLabel(generation.time);
-  summary.append(symbol, label, timestamp, traceIcon("chevron"));
+  label.append(title);
+  summary.append(symbol, label, traceIcon("chevron"));
   const body = element("div", undefined, "trace-step-detail trace-reasoning-body");
   const text = element("div", undefined, "trace-reasoning-text");
   body.append(text);
   entry.append(summary, body);
-  view.timeline.insertBefore(entry, generation.update?.entry || null);
-  const reasoning = { entry, title, preview, body, text };
-  summary.addEventListener("click", () => { reasoning.preference = !entry.open; });
+  view.timeline.append(entry);
+  const reasoning = { entry, title, text };
   entry.addEventListener("toggle", updateJump);
   return reasoning;
 }
@@ -991,7 +993,7 @@ function assistantGeneration(view, event) {
   const id = event.data.generation_id;
   if (!view.generation || view.generation.id !== id) {
     view.generation?.reasoningRow?.entry.remove();
-    view.generation?.update?.entry.remove();
+    view.generation?.update?.remove();
     view.generation = { id, time: event.created_at, reasoning: "", content: "" };
   }
   return view.generation;
@@ -1001,36 +1003,23 @@ function paintGeneration(view, generation, settled = false) {
   const running = view.traceStatus === "running" && !generation.interrupted;
   const thinking = !settled && running && !generation.content.trim();
   if (generation.reasoning.trim()) {
-    const row = generation.reasoningRow ||= createReasoning(view, generation);
+    const row = generation.reasoningRow ||= createReasoning(view);
     setText(row.title, thinking ? "正在思考" : "思考过程");
-    const preview = generation.reasoning.trim().replace(/\s+/g, " ");
-    setText(row.preview, thinking ? preview.slice(-160) : preview.slice(0, 160));
-    row.entry.dataset.live = String(thinking);
-    if (row.preference === undefined) row.entry.open = thinking;
-    const atBottom = row.body.scrollHeight - row.body.scrollTop - row.body.clientHeight < 24;
     if (settled) renderMarkdown(row.text, generation.reasoning);
     else setText(row.text, generation.reasoning);
-    if (thinking && atBottom) row.body.scrollTop = row.body.scrollHeight;
   }
   if (!settled && view.traceStatus === "completed") {
-    generation.update?.entry.remove();
+    generation.update?.remove();
     generation.update = undefined;
   } else if (generation.content.trim()) {
     if (!generation.update) {
-      const update = addTraceEntry(view, "message", "助手更新", "", generation.time);
-      update.entry.classList.add("trace-update");
-      const body = element("div", undefined, "trace-entry-body");
-      update.message = element("div", undefined, "message");
-      body.append(update.message);
-      update.entry.append(body);
-      generation.update = update;
+      const message = element("div", undefined, "message");
+      view.answer.before(message);
+      generation.update = message;
     }
     const update = generation.update;
-    const live = !settled && running;
-    setText(update.label, live ? "助手正在更新" : settled ? "助手更新" : "部分回复");
-    update.entry.dataset.live = String(live);
-    if (settled) renderMarkdown(update.message, generation.content);
-    else setText(update.message, generation.content);
+    if (settled) renderMarkdown(update, generation.content);
+    else setText(update, generation.content);
   }
 }
 
@@ -1077,13 +1066,19 @@ function appendEvents(view, events, id) {
       generation.content = data.message?.content ?? "";
       for (const call of data.calls || []) view.plannedCalls.set(call.call_id, call.arguments);
       if (!data.calls?.length && view.traceStatus === "completed") {
-        generation.update?.entry.remove();
+        generation.update?.remove();
         generation.content = "";
       }
+      // Keep commentary visible and start a new command group after each update.
+      if (data.calls?.length && generation.content.trim() && view.timeline.querySelector(".trace-step")) {
+        startTraceGroup(view, id);
+        if (generation.reasoningRow) view.timeline.append(generation.reasoningRow.entry);
+      }
       paintGeneration(view, generation, true);
+      if (data.calls?.length && generation.update) view.trace.before(generation.update);
       view.generation = null;
       view.phase = data.calls?.length ? "preparing" : "finishing";
-      if (!data.calls?.length) view.finalUpdate = generation.update?.entry;
+      if (!data.calls?.length) view.finalUpdate = generation.update;
     } else if (type === "skill_review") {
       const labels = { queued: "技能复盘排队中", running: "正在提炼技能", completed: "技能已沉淀", proposed: "已生成技能候选", skipped: "本次无需沉淀技能", failed: "技能复盘失败" };
       view.skillReviewPending = ["queued", "running"].includes(data.status);
@@ -1094,19 +1089,19 @@ function appendEvents(view, events, id) {
       addTraceEntry(view, "screen", "已连接" + target, data.worker_id, event.created_at);
     } else if (type === "model_retry") {
       view.generation?.reasoningRow?.entry.remove();
-      view.generation?.update?.entry.remove();
+      view.generation?.update?.remove();
       view.generation = null;
       addTraceEntry(view, "activity", "模型请求失败，正在重试", `第 ${data.attempt} 次重试`, event.created_at);
     } else if (type === "model_compatibility" && data.reasoning_effort === "none") {
       addTraceEntry(view, "activity", "模型兼容模式", "该模型通过 Chat Completions 调用工具时已自动关闭推理。", event.created_at);
     } else if (type === "model_compatibility" && data.image_input === "unsupported") {
       view.generation?.reasoningRow?.entry.remove();
-      view.generation?.update?.entry.remove();
+      view.generation?.update?.remove();
       view.generation = null;
       addTraceEntry(view, "activity", "模型不支持图片输入", "已告知模型无法查看图片，任务将继续执行。", event.created_at);
     } else if (type === "context_compaction") {
       view.generation?.reasoningRow?.entry.remove();
-      view.generation?.update?.entry.remove();
+      view.generation?.update?.remove();
       view.generation = null;
       const title = data.reason === "context_overflow" ? "上下文超限，已自动压缩" : "上下文已压缩";
       const detail = data.truncate ? "已摘要历史记录并截断大型工具结果，任务继续执行。" : "已摘要较早的执行记录，完整历史仍保留在工作区。";
@@ -1132,10 +1127,7 @@ function appendEvents(view, events, id) {
   if (view.generation) paintGeneration(view, view.generation);
   paintRunProgress(view);
   const { toolCallCount, modelResponseCount } = view;
-  setText(view.traceCount, toolCallCount + " 次工具调用");
-  view.traceCount.hidden = !toolCallCount;
-  view.tracePending.hidden = view.timeline.childElementCount > 0;
-  view.tracePending.textContent = active.has(view.traceStatus) ? "等待执行步骤…" : "暂无执行步骤";
+  refreshTraceHeading(view);
   view.raw.hidden = !view.eventLog.length;
   setText(view.traceTotals, toolCallCount + " 次工具调用 · " + modelResponseCount + " 轮模型响应");
   showRawEvents(view);
@@ -1153,15 +1145,15 @@ async function loadTrace(view, id, force = false) {
     if (!view.trace.isConnected) return;
     if (events.length || !view.traceLoaded || !view.traceError.hidden) {
       preserveScroll(() => {
-        appendEvents(view, events, id);
         view.traceError.hidden = true;
+        appendEvents(view, events, id);
         view.traceLoaded = true;
       }, !view.traceOpening);
     }
   } catch (error) {
     if (view.trace.isConnected && (view.traceError.hidden || view.traceError.textContent !== error.message)) {
       preserveScroll(() => {
-        view.tracePending.hidden = true;
+        view.trace.hidden = false;
         view.traceError.textContent = error.message;
         view.traceError.hidden = false;
       }, !view.traceOpening);
@@ -1180,32 +1172,51 @@ function updateTrace(view, value) {
   const previous = view.traceStatus;
   if (previous === value.status) return;
   view.traceStatus = value.status;
-  view.trace.dataset.state = value.status;
-  view.traceStatusLabel.textContent = names[value.status] || "";
-  if (view.tracePreference === undefined) view.trace.open = active.has(value.status);
   for (const step of view.calls.values()) refreshTraceStep(step, value.status);
-  if (view.traceLoaded) {
-    view.tracePending.textContent = active.has(value.status) ? "等待执行步骤…" : "暂无执行步骤";
-  }
+  refreshTraceHeading(view);
   if (active.has(previous) && !active.has(value.status)) void loadTrace(view, value.id, true);
+}
+
+function refreshTraceHeading(view, finished = false) {
+  const { trace, timeline, traceStatus: status } = view;
+  const running = !finished && status === "running";
+  const task = view.task.trim().split("\n")[0];
+  const count = timeline.querySelectorAll(".trace-step").length;
+  let heading = running ? "正在思考" : "思考与执行记录";
+  if (count) {
+    heading = running ? "正在执行操作" : "执行了 " + count + " 项操作";
+    if (task && task.length <= 32 && !finished) heading = task;
+    if (timeline.querySelector('[data-tone="error"]')) heading += " · 有操作失败";
+  }
+  setText(view.heading, heading);
+  trace.dataset.live = String(running && view.phase !== "finishing" && !view.generation?.content.trim());
+  trace.hidden = !timeline.childElementCount && view.traceError.hidden && active.has(status);
+}
+
+function startTraceGroup(view, id) {
+  if (view.trace) refreshTraceHeading(view, true);
+  const trace = element("details", undefined, "trace");
+  const summary = element("summary", undefined, "trace-summary");
+  const heading = element("span", undefined, "trace-title");
+  summary.append(traceIcon("terminal"), heading, traceIcon("chevron"));
+  const body = element("div", undefined, "trace-body");
+  const timeline = element("div", undefined, "trace-timeline");
+  body.append(timeline, view.traceError, view.raw);
+  trace.append(summary, body);
+  view.answer.before(trace);
+  Object.assign(view, { trace, timeline, heading });
+  summary.addEventListener("click", () => { view.traceOpening = !trace.open; });
+  trace.addEventListener("toggle", () => {
+    updateJump();
+    if (!trace.open) return;
+    if (trace === view.trace) void loadTrace(view, id);
+    for (const step of view.calls.values()) loadTraceScreenshot(view, step, id);
+  });
 }
 
 function createTurn(value) {
   const node = element("article", undefined, "turn");
   node.dataset.runId = value.id;
-
-  const trace = element("details", undefined, "trace");
-  const summary = element("summary", undefined, "trace-summary");
-  const symbol = element("span", undefined, "trace-symbol");
-  symbol.append(traceIcon("activity"));
-  const traceCount = element("span", undefined, "trace-count");
-  traceCount.hidden = true;
-  const traceStatusLabel = element("span", undefined, "trace-status");
-  summary.append(symbol, element("span", "运行过程", "trace-title"), traceCount, traceStatusLabel, traceIcon("chevron"));
-
-  const body = element("div", undefined, "trace-body");
-  const timeline = element("div", undefined, "trace-timeline");
-  const tracePending = element("p", "正在读取记录…", "trace-note");
   const traceError = element("p", undefined, "trace-error");
   traceError.hidden = true;
   const raw = element("details", undefined, "trace-log");
@@ -1215,8 +1226,7 @@ function createTurn(value) {
   rawSummary.append(traceIcon("chevron"), element("span", "原始事件"), traceTotals);
   const rawEntries = element("div", undefined, "trace-log-entries");
   raw.append(rawSummary, rawEntries);
-  body.append(timeline, tracePending, traceError, raw);
-  trace.append(summary, body);
+
 
   const answer = element("div", undefined, "turn-answer");
   const deliveryLink = element("button", "在工作区查看本轮产物", "delivery-link");
@@ -1233,26 +1243,17 @@ function createTurn(value) {
   const skillReview = element("p", undefined, "skill-review-status");
   skillReview.hidden = true;
   skillReview.setAttribute("role", "status");
-  response.append(trace, answer, deliveryLink, skillReview);
+  response.append(answer, deliveryLink, skillReview);
   const prompt = promptMessage(value.task);
   node.append(prompt.node, response);
   const view = {
-    node, trace, timeline, tracePending, traceError, traceCount, traceStatusLabel, answer, skillReview,
+    node, traceError, answer, skillReview,
     uploads: prompt.files, task: value.task, deliveryLink,
     raw, traceTotals, rawEntries, after: 0, eventLog: [], logRendered: 0, calls: new Map(), plannedCalls: new Map(),
     toolCallCount: 0, modelResponseCount: 0,
   };
-  summary.addEventListener("click", () => {
-    view.tracePreference = !trace.open;
-    view.traceOpening = view.tracePreference;
-  });
-  rawSummary.addEventListener("click", () => { view.tracePreference = true; });
+  startTraceGroup(view, value.id);
   raw.addEventListener("toggle", () => preserveScroll(() => showRawEvents(view), false));
-  trace.addEventListener("toggle", () => {
-    if (!trace.open) return;
-    void loadTrace(view, value.id);
-    for (const step of view.calls.values()) loadTraceScreenshot(view, step, value.id);
-  });
   updateTrace(view, value);
   turns.set(value.id, view);
   if (!active.has(value.status)) visibleHistoryTurns.observe(node);
@@ -1264,13 +1265,10 @@ function turnProgress(state, error) {
   const card = element("div", undefined, "turn-progress");
   card.dataset.state = state;
   card.setAttribute("role", "status");
-  const indicator = element("span", undefined, "activity-indicator");
-  indicator.setAttribute("aria-hidden", "true");
-  indicator.append(element("span"), element("span"), element("span"));
   const copy = element("div", undefined, "activity-copy");
   copy.append(element("span", title, "activity-title"),
     element("span", error || description, "activity-description"));
-  card.append(indicator, copy);
+  card.append(copy);
   return card;
 }
 
