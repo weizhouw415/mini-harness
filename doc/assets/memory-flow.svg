@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="830" viewBox="0 0 960 830" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">Mini Harness 记忆管理流程</title>
+  <desc id="desc">回答前读取共享文档、个人文档与 SQLite 记录，结合会话和任务进度构建上下文。主动保存和后台提取的记忆写入 SQLite，并用于更新个人文档和日记。</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 18px; text-anchor: middle; fill: #282641 }
+    .page { fill: #ffffff }
+    .heading { font-size: 21px; font-weight: 650; text-anchor: start }
+    .name { font-size: 21px; font-weight: 600 }
+    .sub { font-size: 16px; fill: #5e6174 }
+    .divider { stroke: #dedeea; fill: none }
+    .art { fill: #fff; stroke: #737389; stroke-linejoin: round; stroke-width: 1.1 }
+    .art .shadow { fill: #eeeef8 }
+    .art .rules { stroke: #b7b8ce; fill: none }
+    .art .swatch { fill: #5948bb; stroke: none }
+    .art .soft, .context { fill: #eeebff; stroke: none }
+    .art .accent, .read, .write { stroke: #6550bf; stroke-linecap: round; stroke-linejoin: round; fill: none; stroke-width: 1.9 }
+    .write { stroke: #138366 }
+    .dream { fill: #176c56; font-size: 18px }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #eeeeff }
+      .page, .art { fill: #161822 }
+      .sub { fill: #bcbfd4 }
+      .divider { stroke: #3a3e50 }
+      .art { stroke: #abaec3 }
+      .art .shadow { fill: #292b38 }
+      .art .rules { stroke: #696d89 }
+      .art .swatch { fill: #bcaaff }
+      .art .soft, .context { fill: #312e50 }
+      .art .accent, .read { stroke: #bcaaff }
+      .write { stroke: #63d9b0 }
+      .dream { fill: #82e6c7 }
+    }
+  </style>
+  <rect class="page" width="960" height="830" rx="14"/>
+  <path class="read" d="M30 34h22" style="stroke-width:4"/>
+  <text x="66" y="41" class="heading">Mini Harness · 回答前读取记忆</text>
+  <text x="480" y="85" class="name">新请求「继续昨天的部署」</text>
+  <text x="480" y="114" class="sub">先确定个人记忆范围 · 网页与 CLI 共用，飞书按应用和发送者区分</text>
+
+  <!-- Read three sources within the current user's scope. -->
+  <path class="read" d="M480 130V165 M474 159L480 165L486 159 M170 165V143H790V165 M164 159L170 165L176 159 M784 159L790 165L796 159"/>
+  <path class="divider" d="M325 189V424 M635 189V424"/>
+  <g transform="translate(170 0)">
+    <g class="art" transform="translate(-80 175) scale(1.06)">
+      <g transform="matrix(1 .25 -.55 .68 55 6)">
+      <path class="shadow" d="M8 15H90V94H8Z"/>
+      <path d="M4 8H86V87H4Z"/>
+      <path d="M0 0H68L82 14V79H0Z"/>
+      <path class="shadow" d="M68 0V14H82Z"/>
+      <path class="swatch" d="M9 10H43V15H9Z"/>
+      <path class="rules" d="M9 24H70M9 32H65M9 40H52M9 54H68M9 62H61M9 70H44"/>
+      <path class="accent" d="M9 48H37"/>
+      </g>
+    </g>
+    <text y="300" class="name">共享文档</text>
+    <text y="326" class="sub">每轮读取 · 仅手动修改</text>
+    <text y="363">SOUL.md　人格</text>
+    <text y="390">IDENTITY.md　身份</text>
+    <text y="417">AGENTS.md　协作规范</text>
+  </g>
+  <g transform="translate(480 0)">
+    <g class="art" transform="translate(-80 175) scale(1.06)">
+      <g transform="matrix(1 .25 -.55 .68 48 5)">
+      <path class="shadow" d="M0 4H101V84H0Z"/>
+      <path d="M0 0Q24 -4 50 4Q78 -4 101 0V80Q79 76 50 84Q23 76 0 80Z"/>
+      <path d="M50 4V84"/>
+      <path class="soft" d="M6 7H43V42H6Z"/>
+      <circle class="swatch" cx="24" cy="18" r="6"/>
+      <path class="swatch" d="M13 35Q14 21 24 26Q34 21 35 35Z"/>
+      <path class="rules" d="M7 51H42M7 59H35M7 67H39M59 22H93M59 30H89M59 38H90M59 53H92M59 61H88M59 69H79"/>
+      <path class="accent" d="M59 13H80M59 46H72"/>
+      <path class="swatch" d="M84 0H93V16L88 12L84 16Z"/>
+      </g>
+    </g>
+    <text y="300" class="name">个人文档</text>
+    <text y="326" class="sub">每轮限量读取 · 手写优先</text>
+    <text y="363">USER.md　用户画像</text>
+    <text y="390">MEMORY.md　长期经验</text>
+    <text y="417">按需加载 TOOLS.md 和日记</text>
+  </g>
+  <g transform="translate(790 0)">
+    <g class="art" transform="translate(-80 175) scale(1.06)">
+      <path class="shadow" d="M31 24V69A43 15 0 0 0 117 69V24Z"/>
+      <path d="M31 24V43A43 15 0 0 0 117 43V24Z"/>
+      <ellipse cx="74" cy="24" rx="43" ry="15"/>
+      <path class="soft" d="M41 24a33 10 0 1 0 66 0a33 10 0 1 0 -66 0"/>
+      <path class="rules" d="M31 56A43 15 0 0 0 117 56M51 20L85 30M62 17L96 27M55 29L86 17M68 32L99 20"/>
+      <circle cx="45" cy="44" r="2.5" class="swatch"/>
+      <circle cx="45" cy="66" r="2.5" class="swatch"/>
+      <circle cx="110" cy="57" r="15"/>
+      <circle cx="110" cy="57" r="11" class="accent"/>
+      <path class="accent" stroke-linecap="round" d="M121 68L133 80"/>
+    </g>
+    <text y="300" class="name">SQLite 检索</text>
+    <text y="326" class="sub">按请求补充相关记录</text>
+    <text y="363">事实、偏好与任务经历</text>
+    <text y="390">排除文档已带入的记忆</text>
+    <text y="417">提到过往时再查历史</text>
+  </g>
+  <path class="read" d="M170 438V454H790V438 M480 438V473 M474 467L480 473L486 467"/>
+  <rect class="context" x="30" y="482" width="900" height="54" rx="10"/>
+  <text x="480" y="515"><tspan font-weight="600">组装模型上下文</tspan><tspan dx="20">筛选、去重、限长，再加入当前请求、会话历史和任务进度</tspan></text>
+  <path class="read" d="M480 546V570 M474 564L480 570L486 564"/>
+  <text x="480" y="599" class="name">模型回答或调用工具</text>
+  <text x="480" y="625" class="sub">长任务用工作检查点保留进度</text>
+
+  <!-- Write to SQLite before projecting selected records into personal documents. -->
+  <path class="divider" d="M30 649H930"/>
+  <path class="write" d="M30 677h22" style="stroke-width:4"/>
+  <text x="66" y="684" class="heading">保存新记忆 · 留给下一次对话</text>
+  <g transform="translate(170 0)">
+    <g class="write" transform="translate(-14 701) scale(1.16)"><path d="M13 4H4V21H20V12M8 13L18 3L21 6L11 16L7 17Z"/></g>
+    <text y="752" class="name">用户说「记住」</text>
+    <text y="776" class="sub">或在 API 任务成功后自动提取</text>
+  </g>
+  <g transform="translate(480 0)">
+    <g class="write" transform="translate(-14 701) scale(1.16)"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19C3 23 21 23 21 19V5M3 12C3 16 21 16 21 12"/></g>
+    <text y="752" class="name">写入 SQLite</text>
+    <text y="776" class="sub">保存内容、来源与版本</text>
+  </g>
+  <g transform="translate(790 0)">
+    <g class="write" transform="translate(-14 701) scale(1.16)"><path d="M6 2H15L20 7V22H4V2ZM14 2V8H20M8 12H16M8 16H14"/></g>
+    <text y="752" class="name">更新个人文档与日记</text>
+    <text y="776" class="sub">保留手动修改，跳过短期条目</text>
+  </g>
+  <path class="write" d="M284 716H366 M359 710L366 716L359 722 M594 716H676 M669 710L676 716L669 722"/>
+  <text x="480" y="812" class="dream">每日 Dream 整理数据库，合并重复项，暂停召回冲突项</text>
+</svg>

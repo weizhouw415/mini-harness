@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from harness.api.chatgpt import Selection, chatgpt_router
+from harness.api.memory_documents import document_router
 from harness.api.model_cli import cli_model_router
 from harness.siwc import Accounts
 from harness.artifacts.files import MAX_FILE_BYTES, MAX_UPLOADS, file_name
@@ -161,7 +162,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     accounts = Accounts(settings.data_dir) if local_ui else None
     capability_config = CapabilityConfig(settings)
     memory_config = MemoryConfig(settings)
-    memory_store = MemoryStore(store)
+    memory_store = MemoryStore(store, memory_config)
 
     def retain_run(worker_id: str, run_id: str, workspace_id: str) -> bool:
         try:
@@ -334,6 +335,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
 
     @app.exception_handler(RequestValidationError)
     async def validate_request(request: Request, error: RequestValidationError):
+        if request.url.path.startswith("/ui/memory/documents/"):
+            return JSONResponse({"detail": "请检查文档大小、版本和操作类型。"}, 422)
         if request.url.path.rstrip("/") == "/v1/settings/feishu":
             # Validation errors can otherwise echo the credential or the request body.
             return JSONResponse({"detail": "飞书配置格式有误，请检查 App ID、App Secret 和用户 Open ID。"}, 422)
@@ -352,6 +355,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         "app.js": "text/javascript",
         "chatgpt.js": "text/javascript",
         "schedule.js": "text/javascript",
+        "memory.js": "text/javascript",
         "schedule.css": "text/css",
         "tasks.js": "text/javascript",
         "tasks.css": "text/css",
@@ -441,6 +445,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         await feishu_registration.cancel(registration_id)
         return Response(status_code=204)
 
+    app.include_router(document_router(memory_store.documents, require_local_model_access))
+
     @app.get("/ui/memory/settings", include_in_schema=False)
     async def read_memory_settings(request: Request):
         require_local_model_access(request)
@@ -457,7 +463,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         return memory_store.search(session_id, q, limit=50, include_global=memory_config.values["personal"])
 
     @app.post("/v1/memory", dependencies=control)
-    async def remember(request: MemoryRequest):
+    def remember(request: MemoryRequest):
         if request.scope == "global" and not memory_config.values["personal"]:
             raise HTTPException(403, "Personal memory is disabled.")
         try:
@@ -533,7 +539,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         return memory_store.source(session_id, memory_id, include_global=memory_config.values["personal"])
 
     @app.delete("/v1/memory/{memory_id}", dependencies=control)
-    async def forget_memory(memory_id: str, session_id: str):
+    def forget_memory(memory_id: str, session_id: str):
         return memory_store.forget(session_id, memory_id, include_global=memory_config.values["personal"])
 
     @app.get("/ui/capabilities", include_in_schema=False)

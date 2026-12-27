@@ -2,13 +2,14 @@
   <img src="harness/api/web/logo.svg" width="88" height="88" alt="Mini Harness 标志">
 </p>
 <h1 align="center">Mini Harness</h1>
-<p align="center">用一个 Bash 工具驱动桌面与浏览器的轻量 Agent 运行时。</p>
+<p align="center">轻量 Agent 运行时，用一个 Bash 工具操作桌面与浏览器，支持跨会话记忆。</p>
 <p align="center">
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="#运行流程">运行流程</a> ·
+  <a href="#记忆管理">记忆管理</a> ·
   <a href="#文档">文档</a>
 </p>
 
@@ -51,6 +52,18 @@ Agent 用 `harness browser` 操作网页，用 `harness computer` 操作本机�
 
 在对话中说明时间和任务，即可创建定时任务。计划也可以从侧栏和 `mini-harness schedule` 管理。 [定时任务使用说明](doc/usage.md#定时任务)
 
+## 记忆管理
+
+Mini Harness 可以跨会话记住你的偏好，帮你接着上次的进度工作。比如，告诉 Agent **「记住，以后先给结论」**，它在新对话中也能按这个偏好回答。
+
+记忆默认关闭。在 **设置 → 记忆** 中启用记忆和个人跨会话记忆。网页和 CLI 共用一份用户画像，飞书按应用和发送者分别保存。
+
+Markdown 文档记录助手风格和用户画像，SQLite 保存并检索相关记忆，Dream 每天合并重复项、标记冲突。点击 **管理文档** 即可编辑文档或恢复历史版本。
+
+![记忆读写流程。Agent 从 Markdown 和 SQLite 获取回答所需的上下文，将新记忆保存到 SQLite，并按设置更新个人文档与日记。](doc/assets/memory-flow.svg)
+
+[查看记忆管理流程与配置说明](doc/skills-and-memory.md#记忆管理流程)
+
 ## 文档
 
 | 主题 | 内容 |
@@ -60,5 +73,5 @@ Agent 用 `harness browser` 操作网页，用 `harness computer` 操作本机�
 | [Worker 指南](doc/workers.md) | 连接桌面、浏览器工作区与 Computer CLI |
 | [飞书 IM 接入](doc/feishu.md) | 扫码创建、手动接入、单聊指令与附件 |
 | [运行架构](doc/architecture.md) | 单工具架构、模型请求与会话 |
-| [Skills 与记忆](doc/skills-and-memory.md) | 技能复用、记忆设置与管理命令 |
+| [Skills 与记忆](doc/skills-and-memory.md) | 技能复用、Markdown 人格和用户画像、记忆设置与管理命令 |
 | [API 与端到端验收](doc/api-and-testing.md) | 鉴权、Run 与文件接口、测试环境 |

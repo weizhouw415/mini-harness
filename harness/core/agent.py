@@ -27,10 +27,12 @@ from harness.execution.protocol import MAX_BASH_TIMEOUT
 from harness.execution.router import (
     WorkerCallError, WorkerConnection, WorkerDisconnected, WorkerManager, WorkerUnavailable, desktop_workspace_id,
 )
-from harness.memory.commands import is_memory_command, run_memory_command
+from harness.memory.commands import is_memory_command, requests_forget, run_memory_command
 from harness.scheduler.commands import MUTATIONS, is_schedule_command, parse_command, run_schedule_command
 from harness.tasks.commands import is_task_command, run_task_command
 from harness.memory.history import references_history
+from harness.memory.recall import recall
+from harness.memory.workspace import clip, load_workspace
 from harness.memory.working import working_checkpoint
 from harness.storage.sqlite import RunStore
 from workers.common.actions import GUI_ACTIONS, SCROLL_DIRECTIONS, point_fields, scroll_deltas, text_field
@@ -222,7 +224,8 @@ class Agent:
                 if not latest["calls"]:
                     output = latest["message"]["content"]
                     self.store.transition(run_id, {"running"}, "completed", output=output,
-                                          memory_extract=bool(not plan_run and self.memory_config
+                                          memory_extract=bool(not plan_run and not requests_forget(history_input)
+                                                              and self.memory_config
                                                               and self.memory_config.values["enabled"]
                                                               and self.memory_config.values["automatic"]),
                                           skill_review=False if plan_run else "auto")
@@ -238,31 +241,40 @@ class Agent:
             if compaction_requested(events) or (compaction is None and previous_size > self.settings.context_chars):
                 reason = "requested" if compaction_requested(events) else "budget"
                 compaction = await compact_context(run, events, previous, llm, self.store, reason=reason)
-            memories, history_matches = [], []
-            if self.memory_store and self.memory_config and self.memory_config.values["enabled"]:
-                personal = self.memory_config.values["personal"]
+            memories, history_matches, memory_documents = [], [], {}
+            memory_settings = self.memory_config.values if self.memory_config else {}
+            if self.memory_store and memory_settings.get("enabled"):
+                personal = memory_settings["personal"]
+                budget = self.settings.context_chars // (2 ** overflow_retries)
+                memory_documents, excluded = await asyncio.to_thread(
+                    load_workspace, self.memory_store, run["session_id"], history_input, personal=personal,
+                    budget=budget // 5, using_tools=bool(turns))
+                remaining = min(4500, budget // 10)
                 if memory_ids is None:
                     snapshot = next((event["data"] for event in events if event["type"] == "memory_snapshot"), None)
                     if snapshot is None:
-                        matches = self.memory_store.search(run["session_id"], run["task"], limit=5,
-                                                           include_global=personal)
-                        profile = [item for item in self.memory_store.search(
-                            run["session_id"], limit=100, include_global=personal)
-                                   if item["kind"] == "preference"][:3]
-                        matches = list({item["id"]: item for item in [*profile, *matches]}.values())[:8]
+                        matches = await recall(self.memory_store, run["session_id"], history_input,
+                                               include_global=personal, exclude_ids=excluded,
+                                               limit=max(1, remaining // 350))
                         snapshot = {"ids": [item["id"] for item in matches]}
                         self.store.event(run_id, "memory_snapshot", snapshot)
                     memory_ids = snapshot["ids"]
+                rendered_docs = "\n".join(memory_documents.values())
                 for identifier in memory_ids:
+                    if identifier in excluded:
+                        continue
                     try:
                         item = self.memory_store.get(run["session_id"], identifier, include_global=personal)
                     except ValueError:
                         continue
-                    remaining = 4000 - sum(len(value["content"]) for value in memories)
-                    if remaining <= 0:
+                    if item["content"] in rendered_docs:
+                        continue
+                    overhead = len(item["memory_key"]) + len(identifier) + 50
+                    if remaining <= overhead:
                         break
-                    memories.append({"id": item["id"], "memory_key": item["memory_key"],
-                                     "content": item["content"][:remaining]})
+                    content = clip(item["content"], remaining // 3, remaining - overhead)
+                    memories.append({"id": item["id"], "memory_key": item["memory_key"], "content": content})
+                    remaining -= overhead + sum(1 if c.isascii() else 3 for c in content)
                 if history_requested:
                     query = (history_input if len(history_input) <= 500
                              else history_input[:249] + " " + history_input[-250:])
@@ -303,12 +315,16 @@ class Agent:
             if routed_workers is not None and callable(list_workers):
                 environment = execution_context(list_workers(), run, routed_workers,
                                                 computer_use=enabled.get("computer_use", False))
+            # A setting can change during network-backed retrieval or a worker refresh.
+            if self.memory_config and self.memory_config.values != memory_settings:
+                continue
             messages = build_messages(run, capabilities, skill_profiles, previous, events, directory,
                                       self.settings.context_chars,
                                       file_path=lambda identifier: self.store.run_file(run_id, identifier)[1],
                                       cli_capabilities=enabled, memories=memories, history_matches=history_matches,
-                                      memory_enabled=bool(self.memory_config and self.memory_config.values["enabled"]),
-                                      memory_personal=bool(self.memory_config and self.memory_config.values["personal"]),
+                                      memory_documents=memory_documents,
+                                      memory_enabled=memory_settings.get("enabled", False),
+                                      memory_personal=memory_settings.get("personal", False),
                                       history_requested=history_requested,
                                       working_checkpoint=checkpoint, skill_directory=skill_directory,
                                       compaction=compaction, execution_context=environment)

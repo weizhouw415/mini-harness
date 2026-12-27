@@ -4,7 +4,10 @@ import re
 from hashlib import sha256
 from uuid import uuid4
 
+from harness.memory.curation import refresh_documents, sync_enabled
+from harness.memory.documents import MemoryDocuments
 from harness.memory.history import HistorySearch
+from harness.memory.owners import migrate_owners, owner_for
 from harness.memory.redaction import _safe_text
 from harness.storage.sqlite import Conflict, NotFound, now
 
@@ -26,7 +29,8 @@ def _contains_credential(key: str, content: str) -> bool:
 class MemoryStore:
     """Stores memory in the control-plane database shared by every worker."""
 
-    def __init__(self, runs):
+    def __init__(self, runs, config=None):
+        self.config = config
         self.runs = runs
         self.history = HistorySearch(runs)
         with runs.connect() as db:
@@ -64,6 +68,18 @@ class MemoryStore:
                     version INTEGER,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS memory_selections (
+                    memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                    version INTEGER NOT NULL,
+                    name TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS memory_conflicts (
+                    first_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                    first_version INTEGER NOT NULL,
+                    second_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                    second_version INTEGER NOT NULL,
+                    PRIMARY KEY(first_id,second_id)
+                );
                 CREATE TABLE IF NOT EXISTS memory_tombstones (
                     scope TEXT NOT NULL,
                     scope_id TEXT NOT NULL,
@@ -83,22 +99,24 @@ class MemoryStore:
                     raise
                 self.fts = False
 
+            migrate_owners(db)
+        self.documents = MemoryDocuments(runs)
+
     @staticmethod
-    def _scope_id(session_id, scope):
+    def _scope_id(db, session_id, scope):
         if scope == "global":
-            return "installation"
+            return owner_for(db, session_id)
         if scope == "session" and session_id:
             return session_id
         raise ValueError("A valid session and memory scope are required.")
 
     @staticmethod
-    def _visible(row, session_id, include_global):
+    def _visible(db, row, session_id, include_global):
         return (row["scope"] == "session" and row["scope_id"] == session_id or
-                row["scope"] == "global" and include_global)
+                row["scope"] == "global" and include_global and row["scope_id"] == owner_for(db, session_id))
 
     def remember(self, session_id, key, content, *, scope="session", kind="preference",
                  source_run_id=None, expected_version=None, explicit=True):
-        scope_id = self._scope_id(session_id, scope)
         if not isinstance(key, str) or not 1 <= len(key.strip()) <= 200:
             raise ValueError("Memory key must contain 1 to 200 characters.")
         if not isinstance(content, str) or not 1 <= len(content.strip()) <= 4000:
@@ -114,6 +132,7 @@ class MemoryStore:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
                 raise NotFound("Session not found.")
+            scope_id = self._scope_id(db, session_id, scope)
             if source_run_id and not db.execute("SELECT 1 FROM runs WHERE id = ? AND session_id = ?", (source_run_id, session_id)).fetchone():
                 raise NotFound("Memory source run not found.")
             tombstone = db.execute("SELECT 1 FROM memory_tombstones WHERE scope=? AND scope_id=? AND kind=? AND key_hash=?",
@@ -148,12 +167,14 @@ class MemoryStore:
             if self.fts:
                 db.execute("DELETE FROM memory_fts WHERE memory_id=?", (memory_id,))
                 db.execute("INSERT INTO memory_fts(memory_id, memory_key, content) VALUES (?, ?, ?)", (memory_id, key, content))
+            if scope == "global" and self.config and sync_enabled(self.config.values):
+                refresh_documents(db, self.documents, scope_id)
             return dict(db.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone())
 
     def get(self, session_id, memory_id, *, include_global=False):
         with self.runs.connect() as db:
             row = db.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
-            if row is None or not self._visible(row, session_id, include_global):
+            if row is None or not self._visible(db, row, session_id, include_global):
                 raise NotFound("Memory not found.")
             return dict(row)
 
@@ -167,8 +188,10 @@ class MemoryStore:
         with self.runs.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
-            if row is None or not self._visible(row, session_id, include_global):
+            if row is None or not self._visible(db, row, session_id, include_global):
                 raise NotFound("Memory not found.")
+            if row["scope"] == "global":
+                self.documents.forget(memory_id, owner=row["scope_id"], content=row["content"], db=db)
             digest = sha256(row["memory_key"].encode()).hexdigest()
             db.execute("INSERT OR REPLACE INTO memory_tombstones VALUES (?, ?, ?, ?, ?)",
                        (row["scope"], row["scope_id"], row["kind"], digest, now()))
@@ -187,8 +210,8 @@ class MemoryStore:
         # Scope first, then rank matches. LIKE also supports short Chinese words.
         terms = list(dict.fromkeys(re.findall(r"[\u4e00-\u9fff]{2,}|[\w.-]+", query.casefold())))
         with self.runs.connect() as db:
-            scope_filter = "((scope='session' AND scope_id=?) OR (scope='global' AND ?))"
-            parameters = [session_id, bool(include_global)]
+            scope_filter = "((scope='session' AND scope_id=?) OR (scope='global' AND scope_id=?))"
+            parameters = [session_id, owner_for(db, session_id) if include_global else None]
             clauses = []
             if terms and self.fts:
                 fragments = list(dict.fromkeys(
@@ -238,7 +261,7 @@ class MemoryStore:
             key, content = key.strip().casefold(), content.strip()
             if _contains_credential(key, content):
                 continue
-            scope_id = self._scope_id(session_id, scope)
+            scope_id = self._scope_id(db, session_id, scope)
             digest = sha256(key.encode()).hexdigest()
             if db.execute("SELECT 1 FROM memory_tombstones WHERE scope=? AND scope_id=? AND kind=? AND key_hash=?",
                           (scope, scope_id, kind, digest)).fetchone():

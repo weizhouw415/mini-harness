@@ -16,6 +16,7 @@
   <script src="/ui/appearance.js" defer></script>
   <script src="/ui/chatgpt.js" defer></script>
   <script src="/ui/app.js" defer></script>
+  <script src="/ui/memory.js" defer></script>
   <script src="/ui/schedule.js" defer></script>
   <script src="/ui/tasks.js" defer></script>
 </head>
@@ -319,13 +320,16 @@
         </section>
         <section id="panel-memory" class="settings-panel" role="tabpanel" aria-labelledby="tab-memory" hidden>
           <form id="memory-settings-form">
-            <div class="settings-panel-header"><div><h3 class="settings-panel-heading">记忆</h3><p class="settings-panel-description">管理记忆功能及其使用范围。</p></div></div>
-            <p class="settings-note">关闭记忆后，已保存的记忆仍会保留。</p>
-            <label class="capability-option" for="memory-enabled"><span><strong>启用记忆</strong><small>在任务中使用保存的记忆和检索历史运行记录。</small></span><input id="memory-enabled" type="checkbox" role="switch"></label>
-            <label class="capability-option" for="memory-automatic"><span><strong>自动提取记忆</strong><small>任务完成后，从用户输入中提取有长期价值的信息。</small></span><input id="memory-automatic" type="checkbox" role="switch"></label>
-            <label class="capability-option" for="memory-personal"><span><strong>个人跨会话记忆</strong><small>网页可搜索本实例历史；飞书仅搜索同一用户的记录。</small></span><input id="memory-personal" type="checkbox" role="switch"></label>
+            <div class="settings-panel-header"><div><h3 class="settings-panel-heading">记忆</h3><p class="settings-panel-description">关闭记忆后，已保存的内容和文档仍会保留。</p></div></div>
+            <label class="capability-option" for="memory-enabled"><span><strong>启用记忆</strong><small>加载助手的人格、身份和协作规范，使用已保存的记忆并检索历史记录。</small></span><input id="memory-enabled" type="checkbox" role="switch"></label>
+            <label class="capability-option" for="memory-automatic"><span><strong>自动提取记忆</strong><small>从任务中提取有长期价值的信息。开启跨会话记忆后，还会定期整理个人文档和日记。</small></span><input id="memory-automatic" type="checkbox" role="switch"></label>
+            <label class="capability-option" for="memory-personal"><span><strong>个人跨会话记忆</strong><small>按用户加载个人文档和记忆。网页可搜索本实例历史，飞书仅搜索同一用户的记录。</small></span><input id="memory-personal" type="checkbox" role="switch"></label>
             <div class="dialog-actions settings-panel-actions"><button class="primary" type="submit">保存更改</button></div>
           </form>
+          <div class="memory-documents-entry">
+            <div><h4>记忆文档</h4><p>用 Markdown 编辑助手的行为和你的偏好，查看每日日记或恢复历史版本。</p></div>
+            <button id="open-memory-documents" type="button" aria-haspopup="dialog" aria-controls="memory-documents">管理文档</button>
+          </div>
         </section>
         <section id="panel-power" class="settings-panel" role="tabpanel" aria-labelledby="tab-power" hidden>
           <div class="settings-panel-header"><div><h3 class="settings-panel-heading">后台运行</h3><p class="settings-panel-description">让飞书和浏览器任务在锁屏后继续运行。</p></div></div>
@@ -394,6 +398,32 @@
         <p id="model-error" role="alert" hidden></p>
         <p id="settings-status" role="status" aria-live="polite" hidden></p>
       </div>
+    </div>
+  </dialog>
+  <dialog id="memory-documents" aria-labelledby="memory-documents-title">
+    <header class="settings-header">
+      <h2 id="memory-documents-title">记忆文档</h2>
+      <button id="memory-document-close" class="settings-close" type="button" aria-label="关闭记忆文档">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div class="memory-document-fields">
+      <label>文档<select id="memory-document-name"></select></label>
+      <label>版本记录<select id="memory-document-version"></select></label>
+    </div>
+    <p id="memory-document-hint"></p>
+    <div class="memory-document-toolbar">
+      <label for="memory-document-content">Markdown</label>
+      <span id="memory-document-count"></span>
+      <button id="memory-document-preview" type="button" aria-pressed="false">预览</button>
+    </div>
+    <textarea id="memory-document-content" spellcheck="false" autocomplete="off" aria-describedby="memory-document-hint"></textarea>
+    <div id="memory-document-rendered" role="region" aria-label="文档预览" tabindex="0" hidden></div>
+    <p id="memory-document-status" role="status"></p>
+    <div class="dialog-actions">
+      <button id="memory-document-refresh" type="button">重新加载</button>
+      <button id="memory-document-reset" type="button">恢复默认</button>
+      <button id="memory-document-save" type="button" class="primary">保存文档</button>
     </div>
   </dialog>
   <dialog id="tasks-dialog" aria-labelledby="tasks-title">

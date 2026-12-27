@@ -37,6 +37,10 @@ _COMPOSITION_ERROR = ("Only read-only harness memory history commands may be com
                       "echo separators, 2>&1, or head -N. Use a standalone literal command otherwise.")
 
 
+def requests_forget(text: str) -> bool:
+    return bool(_FORGET.search(text))
+
+
 def is_memory_command(command: str) -> bool:
     return bool(_INVOCATION.match(command.lstrip(" \t\r\n")))
 
@@ -168,7 +172,7 @@ def run_memory_command(command, store, config, run):
                 row = db.execute("SELECT user_input FROM memory_inputs WHERE run_id=?", (run["id"],)).fetchone()
             user_input = row["user_input"] if row else ""
             item = store.get(session, args[1], include_global=personal)
-            if not _FORGET.search(user_input) or not any(part in user_input for part in
+            if not requests_forget(user_input) or not any(part in user_input for part in
                                                           (item["id"], item["memory_key"], item["content"])):
                 raise ValueError("Forget requires an explicit current user request identifying this memory.")
             value = store.forget(session, args[1], include_global=personal)

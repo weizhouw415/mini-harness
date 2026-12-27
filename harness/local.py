@@ -20,6 +20,8 @@ from harness.config import data_directory, runtime_home
 
 
 _LOCAL_CREDENTIALS = ("HARNESS_API_TOKEN", "HARNESS_WORKER_SECRET")
+_EMBEDDING_SETTINGS = ("HARNESS_MEMORY_EMBEDDING_BASE_URL", "HARNESS_MEMORY_EMBEDDING_MODEL",
+                       "HARNESS_MEMORY_EMBEDDING_API_KEY")
 
 
 def _load_local_config(config: Path, env: dict[str, str]) -> None:
@@ -48,10 +50,18 @@ def _load_local_config(config: Path, env: dict[str, str]) -> None:
             continue
         if key in _LOCAL_CREDENTIALS and not env.get(key):
             env[key] = value
-        elif key == "MINI_DESKTOP_BASH":
+        elif key == "MINI_DESKTOP_BASH" or key in _EMBEDDING_SETTINGS:
             env.setdefault(key, value)
     if not all(env.get(key) for key in _LOCAL_CREDENTIALS):
         raise SystemExit(f"Set HARNESS_API_TOKEN and HARNESS_WORKER_SECRET, or add them to {config}.")
+
+
+def _worker_environment(env: dict[str, str]) -> dict[str, str]:
+    worker = {key: value for key, value in env.items() if key not in _EMBEDDING_SETTINGS}
+    worker["MINI_WORKER_SKILLS_DIR"] = env["HARNESS_SKILLS_DIR"]
+    worker["MINI_WORKER_SECRET"] = worker.pop("HARNESS_WORKER_SECRET")
+    worker.pop("HARNESS_API_TOKEN", None)
+    return worker
 
 
 def _ensure_dependencies(env: dict[str, str], modules: dict[str, str], label: str):
@@ -218,10 +228,7 @@ def main(*, headless: bool = False):
     _ensure_dependencies(env, {"jwt": "pyjwt", "cryptography": "pyjwt", "filelock": "filelock"}, "ChatGPT")
 
     desktop = not headless and sys.platform in {"darwin", "win32"}
-    worker_env = env.copy()
-    worker_env["MINI_WORKER_SKILLS_DIR"] = str(skills_dir)
-    worker_env["MINI_WORKER_SECRET"] = worker_env.pop("HARNESS_WORKER_SECRET")
-    worker_env.pop("HARNESS_API_TOKEN", None)
+    worker_env = _worker_environment(env)
     browser_env = worker_env.copy()
     browser_env["MINI_WORKER_WORKSPACE_ROOT"] = str(browser_workspace)
     if desktop:
