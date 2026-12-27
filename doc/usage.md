@@ -25,6 +25,26 @@ CLI 默认与网页一样按操作自动选择环境。需要固定到指定节�
 
 `mini-harness run` 默认使用自动审批，可用 `--approval-mode manual` 或 `--approval-mode allow` 切换模式。`--wait` 遇到待审批操作时会返回 Run ID 和操作详情。用 `mini-harness approve RUN_ID CALL_ID allow` 放行，或用 `deny` 拒绝。通过 `mini-harness status RUN_ID` 查看后续状态。
 
+### 全局默认模型
+
+在本机运行以下命令。若尚未激活项目虚拟环境，可在项目根目录把命令开头的 `mini-harness` 换成 `.venv/bin/mini-harness`。
+
+```bash
+mini-harness model                   # 当前默认模型
+mini-harness model list              # 可用模型，星号标记当前选项
+mini-harness model set 2             # 按列表编号切换，等同于 mini-harness model 2
+mini-harness model set '供应商/模型名'  # 重名时可用完整名称或编号
+mini-harness model set chatgpt       # 已授权的个人套餐
+mini-harness model default           # 切回最近的全局 API 默认模型
+mini-harness model list --json       # 供脚本读取
+```
+
+`model` 直接更新运行中服务的配置，重启后仍保留。默认本机地址 `http://127.0.0.1:8000` 上，若未设置 `HARNESS_API_TOKEN`，此命令可使用本机 `local.env` 中的令牌。其他本机端口需显式提供令牌。远程地址不提供模型管理。`run` 等其他命令仍按前文配置令牌。
+
+- **API 模型**会成为该供应商的默认模型，并将该供应商设为全局默认。跟随默认的网页、CLI、飞书、定时任务和外部 API 都会使用它。正在运行的 API 任务也可能从下一次请求开始使用新模型。已在飞书用 `/model` 单独选择的会话保持原选择。
+- **ChatGPT 套餐**需要先在网页登录。选择后，本机网页和本机 `mini-harness run` 的新任务使用套餐。`chatgpt` 选取该账号当前模型，未选过时使用账号列表首个可用模型。多账号时用编号，也可用唯一的 `ChatGPT/模型名`。套餐失效或超额时需手动处理。
+- **飞书私聊**要先[绑定本人账号](feishu.md#在飞书切换-chatgpt-套餐)，再发 `/model chatgpt`。飞书的 `/model default` 和 `/new` 跟随全局 API 默认。定时任务、远程客户端和外部 `/v1` 接口继续走 API 配置。
+
 ## 审批模式
 
 输入框下方的审批模式可以在运行中切换。已经开始的工具操作会继续执行，正在等待审批和还未执行的操作按新模式判断。没有运行中的任务时，所选模式用于下一条消息。

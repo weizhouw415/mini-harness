@@ -368,3 +368,13 @@
 #plan-indicator a { margin-left: 6px; }
 #plan-welcome p { line-height: 1.7; color: var(--muted); }
 #plan-welcome .dialog-actions { align-items: center; gap: 16px; }
+
+#plan-feishu { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
+#model-dialog #plan-feishu .provider-name { font-size: 13px; }
+.plan-binding { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.plan-binding select {
+  min-width: 0; max-width: 100%; flex: 1 1 210px; font-size: 12px; padding: 7px;
+  border: 1px solid var(--line); border-radius: 8px; text-overflow: ellipsis;
+  color: var(--ink); background: var(--canvas);
+}
+.plan-binding button { font-size: 12px; padding: 6px 10px; }

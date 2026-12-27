@@ -23,7 +23,7 @@ python3 -m venv .venv && .venv/bin/python -m pip install -e '.[desktop]'
 
 安装一次后，日常启动只运行第二行。
 
-启动器会启用本机桌面控制和 Bash。在[本地 Web UI](http://127.0.0.1:8000/) 打开「设置 → 模型供应商」。可添加兼容 Chat Completions 的 API 供应商，也可点击 **Continue with ChatGPT**，授权后选模型并点击「启用套餐」。个人套餐只用于本人操作的本机界面，飞书、定时任务和对外接口仍使用 API 配置。参见[两种接口和计费方式的区别](doc/chat-completions-vs-responses.md)。
+启动器会启用本机桌面控制和 Bash。在[本地 Web UI](http://127.0.0.1:8000/) 打开「设置 → 模型供应商」。可添加兼容 Chat Completions 的 API 供应商，也可点击 **Continue with ChatGPT**，授权后选模型并点击「启用套餐」。通过 [mini-harness model list](doc/usage.md#全局默认模型) 查看候选，用 `mini-harness model set 2` 切换全局默认。个人套餐支持本机网页、本机 CLI 和[已绑定本人身份的飞书私聊](doc/feishu.md#在飞书切换-chatgpt-套餐)。定时任务和对外接口使用 API 配置。参见[两种接口和计费方式的区别](doc/chat-completions-vs-responses.md)。
 
 其他平台的启动步骤、浏览器依赖和 macOS 桌面权限都在部署指南里。 [安装与部署](doc/getting-started.md)
 

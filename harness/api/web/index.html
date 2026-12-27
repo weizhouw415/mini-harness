@@ -240,7 +240,7 @@
   </aside>
   <dialog id="plan-welcome" aria-labelledby="plan-welcome-title">
     <h2 id="plan-welcome-title">已连接 ChatGPT 套餐</h2>
-    <p>选择模型并启用后，本机对话和工具调用会使用你的 ChatGPT 套餐额度或积分。你可以在 ChatGPT 设置中调整此应用的用量上限。</p>
+    <p>选择模型并启用后，本机网页和命令行任务会使用你的 ChatGPT 套餐额度或积分。飞书私聊需单独绑定。你可以在 ChatGPT 设置中调整此应用的用量上限。</p>
     <form method="dialog" class="dialog-actions">
       <a class="plan-link" href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">管理用量 ↗</a>
       <button type="submit" class="primary" autofocus>知道了</button>
@@ -281,12 +281,13 @@
                 <span class="provider-active" id="plan-badge" hidden>使用中</span>
                 <a class="plan-link" href="https://chatgpt.com/settings/usage" rel="noreferrer" target="_blank">管理用量 ↗</a>
               </div>
-              <p class="provider-detail">仅供本人在本机使用，无需 API Key。账号标识和令牌保存在本机。启用后，对话上下文、附件内容和工具结果会发给 OpenAI，使用套餐额度或积分。</p>
+              <p class="provider-detail">仅供本人使用，无需 API Key。账号标识和令牌保存在本机。启用后，对话上下文、附件内容和工具结果会发给 OpenAI，使用套餐额度或积分。</p>
               <div id="plan-choices"></div>
               <div id="plan-actions" class="provider-actions"></div>
+              <div id="plan-feishu" hidden></div>
               <p id="plan-status" role="status" hidden></p>
             </section>
-            <p class="settings-note">API 供应商单独计费。飞书、定时任务和外部接口使用默认 API 配置。更改该配置可能影响进行中的 API 任务。</p>
+            <p class="settings-note">API 供应商单独计费。飞书默认使用全局 API 模型，可在本人绑定的私聊中用 /model 切换套餐。定时任务和外部接口始终使用 API。</p>
             <div id="provider-list" aria-live="polite"></div>
           </div>
           <form id="model-form" hidden>

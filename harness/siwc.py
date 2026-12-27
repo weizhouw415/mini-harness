@@ -123,6 +123,7 @@ class Accounts:
     def __init__(self, directory: Path):
         self.root = directory / "siwc"
         self.selection = self.root / "selected.json"
+        self.feishu_path = self.root / "feishu.json"
         self.login: Login | None = None
         self.lock = asyncio.Lock()
         self.limited: set[str] = set()
@@ -168,6 +169,21 @@ class Accounts:
 
     def use_api(self):
         self.selection.unlink(missing_ok=True)
+
+    def feishu_binding(self) -> dict | None:
+        binding = _read(self.feishu_path)
+        keys = ("app_id", "open_id", "id", "model")
+        if not all(isinstance(binding.get(k), str) and binding[k] for k in keys):
+            return None
+        return {k: binding[k] for k in keys}
+
+    def bind_feishu(self, app_id: str, open_id: str, profile: str, model: str):
+        self.check_model(profile, model)
+        _write(self.feishu_path, {"app_id": app_id, "open_id": open_id, "id": profile, "model": model})
+
+    def unbind_feishu(self, profile: str):
+        if (self.feishu_binding() or {}).get("id") == profile:
+            self.feishu_path.unlink(missing_ok=True)
 
     def _host_id(self) -> str:
         path = self.root / "host.json"
@@ -295,6 +311,7 @@ class Accounts:
             await self.login.stop()
         async with AsyncFileLock(str(path) + ".lock", timeout=35):
             data = self.account(profile)
+            self.unbind_feishu(profile)
             session = data.pop("session", None)
             if not session:
                 return True

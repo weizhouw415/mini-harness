@@ -23,7 +23,7 @@ python3 -m venv .venv && .venv/bin/python -m pip install -e '.[desktop]'
 
 After installation, run only the second line to start Mini Harness.
 
-The launcher enables local desktop control and Bash. In the [local Web UI](http://127.0.0.1:8000/), open Settings → Model providers (设置 → 模型供应商). Add a Chat Completions provider or choose **Continue with ChatGPT**, authorize plan usage, pick a model and click 启用套餐. Personal plan usage is limited to tasks you start in the local UI. Feishu, schedules and external API clients keep their API provider. See the [protocol comparison in Chinese](doc/chat-completions-vs-responses.md).
+The launcher enables local desktop control and Bash. In the [local Web UI](http://127.0.0.1:8000/), open Settings → Model providers (设置 → 模型供应商). Add a Chat Completions provider or choose **Continue with ChatGPT**, authorize plan usage, pick a model and click 启用套餐. Use [mini-harness model list](doc/usage.md#全局默认模型) to view models and `mini-harness model set 2` to switch the global default. Personal plan usage is available for the local UI, local CLI and an [explicitly linked personal Feishu chat](doc/feishu.md#在飞书切换-chatgpt-套餐). Schedules and external API clients keep the API provider. See the [protocol comparison in Chinese](doc/chat-completions-vs-responses.md).
 
 The setup guide covers browser dependencies, macOS permissions, and setup on Windows, Linux, and Docker. [Installation and deployment](doc/getting-started.md)
 

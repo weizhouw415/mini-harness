@@ -23,6 +23,9 @@ from harness.channels.feishu_transport import (
     RESOURCE_KEY, FeishuCardUnavailable, FeishuReplyUnavailable, FeishuTransportError,
 )
 from harness.config import ModelConfig
+from harness.core.llm import ModelError
+from harness.model_selection import ModelOption, api_options, plan_options, resolve_model
+from harness.siwc import Accounts, LIMIT, USAGE_URL
 from harness.storage.sqlite import Conflict, NotFound, RunStore
 
 
@@ -42,7 +45,8 @@ COMMAND_HELP = (
     "/model — 查看当前模型\n"
     "/model list — 列出已配置模型\n"
     "/model <编号或名称> — 切换当前会话的模型\n"
-    "/model default — 恢复默认模型\n"
+    "/model chatgpt — 使用本机绑定给本人的 ChatGPT 套餐\n"
+    "/model default — 跟随全局 API 默认模型\n"
     "/status — 查看任务状态和当前模型\n"
     "/stop — 取消当前任务\n"
     "/help — 查看指令列表\n"
@@ -364,7 +368,8 @@ class FeishuInbox:
 
     def owns_run(self, app_id: str, sender: str, run_id: str) -> bool:
         with self.store.connect() as db:
-            return db.execute("SELECT 1 FROM feishu_inbox WHERE app_id = ? AND sender = ? AND run_id = ?",
+            return db.execute("""SELECT 1 FROM feishu_inbox
+                              WHERE app_id = ? AND sender = ? AND run_id = ? AND command_reply IS NULL""",
                               (app_id, sender, run_id)).fetchone() is not None
 
     def waiting_approvals(self, app_id: str, sender: str):
@@ -439,7 +444,9 @@ class FeishuInbox:
 
 
 class FeishuService:
-    def __init__(self, store: RunStore, start_run, transport_factory, decide, *, model_config: ModelConfig, cancel_task):
+    def __init__(self, store: RunStore, start_run, transport_factory, decide, *, model_config: ModelConfig,
+                 cancel_task, accounts: Accounts | None = None):
+        self.accounts = accounts
         self.store = store
         self.start_run = start_run
         self.transport_factory = transport_factory
@@ -498,6 +505,9 @@ class FeishuService:
                     path.unlink(missing_ok=True)
             await self.stop()
             self.config = FeishuSettings.model_validate(data)
+            if self.accounts and (binding := self.accounts.feishu_binding()):
+                if not self._binding_enabled(binding):
+                    self.accounts.unbind_feishu(binding["id"])
             self.start()
 
     async def refresh_connection(self, *, expected: FeishuSettings):
@@ -520,15 +530,43 @@ class FeishuService:
         self._connection_error = None
         self._delivery_error = None
 
+    def _binding_enabled(self, binding: dict) -> bool:
+        return (self.config.enabled and binding["app_id"] == self.config.app_id
+                and binding["open_id"] in self.config.allowed_open_ids)
+
+    def _plan_options(self, app_id: str, sender: str) -> list[ModelOption]:
+        if not self.accounts:
+            return []
+        try:
+            binding = self.accounts.feishu_binding()
+            if not binding or not self._binding_enabled(binding) or (
+                    app_id != binding["app_id"] or sender != binding["open_id"]):
+                return []
+            profile = next((p for p in self.accounts.status()["profiles"] if p["id"] == binding["id"]), None)
+            return plan_options(profile, binding["model"]) if profile else []
+        except ModelError:
+            # A broken personal registration must not disable API model commands.
+            return []
+
+    def check_plan_run(self, run: dict):
+        # Check the original direct message again on resume and before each model call.
+        # A schedule or a background wakeup cannot inherit plan access from a session.
+        binding = self.accounts.feishu_binding() if self.accounts else None
+        if (not binding or not self._binding_enabled(binding) or run["channel"] != "feishu"
+                or run["model_provider_id"] != binding["id"]
+                or not self.inbox.owns_run(binding["app_id"], binding["open_id"], run["id"])):
+            raise ModelError("此任务没有可用的飞书个人套餐授权。")
+        self.accounts.check_model(binding["id"], run["model_id"])
+
     @staticmethod
     def _model_label(provider: dict) -> str:
-        name = " ".join(provider.get("name", "").split())[:120]
-        model = " ".join(provider.get("model", "").split())[:180]
-        if not model:
-            return "尚未配置（请在网页设置模型）"
-        return f"{name} / {model}" if name and name != model else model
+        return ModelOption(provider.get("id", ""), provider.get("name", ""), provider.get("model", "")).label
 
-    def _current_model(self, provider_id: str | None, model_id: str | None = None) -> str:
+    def _current_model(self, provider_id: str | None, model_id: str | None,
+                       plans: list[ModelOption]) -> str:
+        if (provider_id or "").startswith("siwc-"):
+            chosen = next((p for p in plans if p.provider_id == provider_id and p.model == model_id), None)
+            return f"{chosen.label}（本会话）" if chosen else "个人套餐不可用，请在本机检查绑定或发送 /model default。"
         provider = self.model_config.provider(provider_id)
         if provider:
             chosen = {**provider, "model": model_id} if model_id in provider.get("models", []) else provider
@@ -550,13 +588,15 @@ class FeishuService:
         session_id = self.inbox.session_for(app_id, sender, db=db)
         provider_id = self.store.session_provider(session_id, db=db) if session_id else None
         model_id = self.store.session_model(session_id, db=db) if session_id else None
+        plans = self._plan_options(app_id, sender) if name in {"model", "status"} else []
+        current = self._current_model(provider_id, model_id, plans)
         if name == "status":
             state = (self.inbox.unfinished_status(db, app_id, sender)
                      or self.inbox.last_run_status(db, session_id))
             status = TASK_STATES.get(state, "暂无任务")
             hint = ("\n这个任务已经暂停了，可以发 /stop 取消，或发 /new 直接开新会话。"
                     if state == "paused" else "")
-            return f"任务状态：{status}{hint}\n当前模型：{self._current_model(provider_id, model_id)}"
+            return f"任务状态：{status}{hint}\n当前模型：{current}"
         if name == "new":
             # 新会话天然有独立的 run 命名空间，所以任何情况下都允许开新会话。
             # 旧会话里已经没有活着的任务（paused / 孤儿记录）就先清理掉，再切换。
@@ -570,19 +610,18 @@ class FeishuService:
                 return "已开启新会话。上一个任务还在跑，发 /stop 可以取消。"
             return "已开启新会话。之前的对话可在网页查看。"
         if not argument:
-            return (f"当前模型：{self._current_model(provider_id, model_id)}\n"
+            return (f"当前模型：{current}\n"
                     "发送 /model list 查看可用模型，或 /model default 恢复默认模型。")
 
-        choices = [{**provider, "model": model} for provider in self.model_config.providers
-                   for model in provider.get("models", [])]
+        choices = api_options(self.model_config) + plans
         selector = argument.casefold()
         if selector == "list":
             if not choices:
                 return "尚未配置可用模型，请先在网页添加模型。"
-            lines = [f"{index}. {self._model_label(provider)}"
-                     for index, provider in enumerate(choices, start=1)]
-            return "\n".join([f"当前模型：{self._current_model(provider_id, model_id)}", *lines,
-                              "发送 /model <编号> 切换当前会话的模型。"])
+            lines = [f"{index}. {option.label}" for index, option in enumerate(choices, start=1)]
+            if plans:
+                lines.append("发送 /model chatgpt 使用本人的 ChatGPT 套餐。")
+            return "\n".join([f"当前模型：{current}", *lines, "发送 /model <编号> 切换当前会话的模型。"])
         if self.inbox.unfinished_status(db, app_id, sender):
             return "还有任务未结束。处理完后再切换模型。"
         if selector == "default":
@@ -590,22 +629,25 @@ class FeishuService:
                 self.store.set_session_provider(session_id, None, db=db)
             return f"当前会话已恢复使用默认模型：{self._model_label(self.model_config.values)}"
 
-        selected = next((provider for index, provider in enumerate(choices, start=1) if selector == str(index)), None)
-        if selected is None:
-            matches = [provider for provider in choices if selector in {
-                provider["id"].casefold(), provider["name"].casefold(), provider["model"].casefold(),
-                f"{provider['name']}/{provider['model']}".casefold(),
-            }]
-            if not matches:
-                return "找不到已配置的模型。发送 /model list 查看选项。"
-            if len(matches) > 1:
-                return "有多个模型匹配。请发送 /model list，然后按编号切换。"
-            selected = matches[0]
+        try:
+            selected = resolve_model(choices, argument)
+        except ValueError as error:
+            if selector == "chatgpt" and not plans:
+                return "请先在本机「设置 → 模型供应商 → ChatGPT 套餐」登录并绑定本人飞书。"
+            return f"{error}发送 /model list 查看选项。"
+        if selected.limited:
+            return LIMIT
+        if selected.plan:
+            try:
+                self.accounts.check_model(selected.provider_id, selected.model)
+            except ModelError:
+                return "该套餐模型不可用，请在本机刷新模型后重新选择。"
         if session_id is None:
             session_id = self.store.create_session("feishu", db=db)
             self.inbox.use_session(db, app_id, sender, session_id)
-        self.store.set_session_provider(session_id, selected["id"], model_id=selected["model"], db=db)
-        return f"当前会话模型已切换为：{self._model_label(selected)}"
+        self.store.set_session_provider(session_id, selected.provider_id, model_id=selected.model, db=db)
+        usage = f"\n将使用本人的 ChatGPT 套餐额度或积分。管理用量 {USAGE_URL}" if selected.plan else ""
+        return f"当前会话模型已切换为：{selected.label}{usage}"
 
     async def _run(self, config: FeishuSettings):
         allowed = frozenset(config.allowed_open_ids)
@@ -891,6 +933,9 @@ class FeishuService:
                 return
             text = {"completed": run["output"] or "任务已完成。", "failed": "任务失败，详情可在 Mini Harness 网页查看。",
                     "cancelled": "任务已取消。"}[status]
+            if status == "failed" and (run.get("model_provider_id") or "").startswith("siwc-"):
+                text = (LIMIT if LIMIT in (run["error"] or "") else
+                        "ChatGPT 任务失败。请在本机检查授权、模型和飞书绑定，或用 /model default 切回全局 API。")
             await self._reply(item, transport, status, text, finished=True, markdown=status == "completed")
 
     async def _start_message(self, item: dict, transport):

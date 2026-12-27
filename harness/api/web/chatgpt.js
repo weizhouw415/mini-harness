@@ -37,6 +37,45 @@ const chatgptPanel = (() => {
     return base + "/accounts/" + encodeURIComponent(id);
   }
 
+  function showFeishu(plan, profile) {
+    const panel = $("plan-feishu");
+    const {app_id, open_ids, binding} = plan.feishu;
+    const linked = binding?.id === profile.id;
+    if (!linked && (!profile.granted || !open_ids.length || !profile.models.length || profile.limited)) return;
+    panel.hidden = false;
+    const heading = element("div", linked ? "本人飞书私聊 · 已绑定" : "本人飞书私聊", "provider-name");
+    const info = linked
+      ? "默认套餐模型 " + binding.model + "。在飞书发送 /model chatgpt 切换，/model default 切回 API。"
+      : "仅绑定自己的 Open ID。绑定后，在飞书私聊发送 /model chatgpt 才会使用套餐。";
+    panel.append(heading, element("p", info, "provider-detail"));
+    const row = element("div", undefined, "plan-binding");
+    const select = element("select");
+    select.id = "plan-feishu-owner";
+    select.setAttribute("aria-label", "本人飞书 Open ID");
+    if (open_ids.length > 1) select.add(new Option("选择本人的 Open ID", ""));
+    for (const id of open_ids) select.add(new Option(id, id));
+    if (linked) select.value = binding.open_id;
+    const bind = element("button", linked ? "更新绑定" : "绑定本人飞书");
+    bind.type = "button";
+    bind.onclick = () => {
+      const model = $("plan-model")?.value;
+      if (!select.value || !model) return status("请选择本人 Open ID 和套餐模型。", true);
+      const replace = binding ? "这将替换之前的绑定。" : "";
+      if (!confirm("确认 " + select.value + " 是你本人的飞书账号，并允许此私聊使用 " +
+          profile.label + " 的 ChatGPT 套餐？" + replace)) return;
+      void action(profile.id, "bind", model, {app_id, open_id: select.value});
+    };
+    row.append(select);
+    if (profile.granted && !profile.limited && profile.models.length) row.append(bind);
+    if (linked) {
+      const remove = element("button", "解除绑定");
+      remove.type = "button";
+      remove.onclick = () => action(profile.id, "unbind");
+      row.append(remove);
+    }
+    panel.append(row);
+  }
+
   function render() {
     const plan = modelConfig.chatgpt;
     $("plan-card").hidden = !plan;
@@ -48,6 +87,8 @@ const chatgptPanel = (() => {
     badge.textContent = ready ? "使用中" : active?.limited ? "已达限额" : "需配置";
     $("plan-actions").replaceChildren();
     $("plan-choices").replaceChildren();
+    $("plan-feishu").replaceChildren();
+    $("plan-feishu").hidden = true;
     status();
     if (pending) {
       button("取消登录", cancel);
@@ -104,16 +145,19 @@ const chatgptPanel = (() => {
       profile.granted ? "" : "plan-signin");
     if (profile.connected) button("退出登录", () => action(profile.id, "logout"));
     button("添加账号", () => signIn(null));
+    if (plan.feishu) showFeishu(plan, profile);
   }
 
-  async function action(id, operation, model) {
+  async function action(id, operation, model, extra = {}) {
     if (busy || pending) return;
     busy = true;
     focusId = id;
     const operations = {
+      bind: ["/feishu", "PUT", "正在绑定…", "已绑定。发送 /model list 查看飞书可用模型。"],
+      unbind: ["/feishu", "DELETE", "正在解除绑定…", "已解除绑定。原套餐会话可发送 /model default 切回 API。"],
       retry: ["/retry", "POST", "正在恢复…", "已允许重试。下次请求将由 OpenAI 核验可用额度。"],
       models: ["/models", "POST", "正在获取可用模型…", "已更新可用模型。"],
-      activate: ["/activate", "PUT", "正在启用…", "已启用。新对话和后续消息将使用 ChatGPT 套餐。"],
+      activate: ["/activate", "PUT", "正在启用…", "已启用。本机网页和命令行的新任务将使用 ChatGPT 套餐。"],
       test: ["/test", "POST", "正在测试…", "模型已成功回复。"],
       logout: ["", "DELETE", "正在退出…", "已退出登录，保留账号标识以便下次连接。"],
     };
@@ -122,14 +166,14 @@ const chatgptPanel = (() => {
     status(loading);
     let error, result;
     try {
-      result = await api(account(id) + suffix, {method, body: model ? {model} : undefined, timeout: 65000});
+      result = await api(account(id) + suffix, {method, body: model ? {model, ...extra} : undefined, timeout: 65000});
     } catch (e) {
       error = e;
     }
     try {
       await loadModel();
       showProviderList();
-      if (operation === "test" && $("plan-model")) {
+      if (["test", "bind"].includes(operation) && $("plan-model")) {
         $("plan-model").value = model;
         $("plan-model").onchange?.();
       }

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from functools import partial
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -47,6 +48,7 @@ class Agent:
     def __init__(self, settings: Settings, store: RunStore, workers: WorkerManager, llm: LLM, *,
                  capability_config=None, memory_store=None, memory_config=None, chatgpt=None):
         self.chatgpt = chatgpt
+        self.check_feishu_plan = None
         self.settings, self.store, self.workers, self.llm = settings, store, workers, llm
         self.capability_config = capability_config
         self.memory_store, self.memory_config = memory_store, memory_config
@@ -177,9 +179,16 @@ class Agent:
         provider = run["model_provider_id"]
         plan_run = (provider or "").startswith("siwc-")
         if plan_run:
-            if not self.chatgpt or run["channel"] != "web":
-                raise ModelError("ChatGPT 套餐仅支持本机 Web 界面发起的任务。")
-            llm = ChatGPTModel(self.chatgpt, provider, run["model_id"])
+            if not self.chatgpt:
+                raise ModelError("当前服务没有启用 ChatGPT 套餐。")
+            guard = None
+            if run["channel"] != "web":
+                if run["channel"] != "feishu" or self.check_feishu_plan is None:
+                    raise ModelError("此来源没有 ChatGPT 套餐授权。")
+
+                guard = partial(self.check_feishu_plan, run)
+                guard()
+            llm = ChatGPTModel(self.chatgpt, provider, run["model_id"], authorize=guard)
         else:
             llm = llm_for_provider(self.llm, provider, session_id=run["session_id"], model_id=run["model_id"])
         snapshots = [event["data"] for event in self.store.events(run_id, include_deltas=False)

@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from harness.api.chatgpt import Selection, chatgpt_router
+from harness.api.model_cli import cli_model_router
 from harness.siwc import Accounts
 from harness.artifacts.files import MAX_FILE_BYTES, MAX_UPLOADS, file_name
 from harness.channels.feishu import FeishuService, FeishuSettings, MAX_TASK_LENGTH
@@ -237,7 +238,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         return store.get(run_id)
 
     feishu = FeishuService(store, start_feishu, feishu_transport_factory, decide_feishu,
-                           model_config=model_config, cancel_task=cancel_task)
+                           model_config=model_config, cancel_task=cancel_task, accounts=accounts)
+    agent.check_feishu_plan = feishu.check_plan_run
     schedules.feishu_settings = lambda: feishu.config
     feishu_registration = FeishuRegistration(feishu)
 
@@ -288,11 +290,9 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
 
     protected = [Depends(authorize)]
 
-    def is_local_ui(request: Request) -> bool:
+    def is_local_peer(request: Request) -> bool:
         if (
             not local_ui or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
-            or request.headers.get("sec-fetch-site") != "same-origin"
-            or request.headers.get("x-harness-ui") != "1"
             or any(name in request.headers for name in ("forwarded", "x-forwarded-for", "x-forwarded-host"))
             or request.client is None
         ):
@@ -301,6 +301,14 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             return ip_address(request.client.host).is_loopback
         except ValueError:
             return False
+
+    def is_local_ui(request: Request) -> bool:
+        return (is_local_peer(request) and request.headers.get("sec-fetch-site") == "same-origin"
+                and request.headers.get("x-harness-ui") == "1")
+
+    def require_local_cli(request: Request):
+        if not is_local_peer(request) or "origin" in request.headers or "sec-fetch-site" in request.headers:
+            raise HTTPException(403, "模型管理命令只允许通过本机回环地址直连。")
 
     async def authorize_control(request: Request, authorization: str = Header(default="")):
         if not is_local_ui(request):
@@ -375,6 +383,10 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
 
     def providers_status():
         plan = accounts.status() if accounts else None
+        if plan is not None:
+            config = feishu.config
+            plan["feishu"] = {"app_id": config.app_id, "binding": accounts.feishu_binding(),
+                              "open_ids": config.allowed_open_ids if config.enabled else []}
         return JSONResponse({
             "chatgpt": plan,
             "providers": [{"id": p["id"], "name": p["name"], "model": p["model"],
@@ -389,7 +401,9 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             raise HTTPException(403, "Open the Web UI on the local server's loopback address.")
 
     if accounts:
-        app.include_router(chatgpt_router(accounts, require_local_model_access))
+        app.include_router(chatgpt_router(accounts, require_local_model_access, feishu))
+        cli_access = [*protected, Depends(require_local_cli)]
+        app.include_router(cli_model_router(model_config, accounts, cli_access))
 
         @app.post("/ui/chatgpt/runs", status_code=202, include_in_schema=False)
         async def plan_run(request: Request, body: PlanRunRequest):
@@ -708,6 +722,20 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             content.extend(chunk)
         return await asyncio.to_thread(store.add_upload, name, bytes(content))
 
+    @app.post("/cli/runs", status_code=202, dependencies=protected, include_in_schema=False)
+    async def cli_run(request: Request, body: RunRequest):
+        # A container can publish its ordinary API to localhost without enabling personal accounts.
+        local_model = None
+        if accounts:
+            require_local_cli(request)
+            selected = accounts.status()["selected"]
+            if selected:
+                accounts.check_model(selected["id"], selected["model"])
+                local_model = (selected["id"], selected["model"])
+        return start(body.task, body.session_id, body.worker_id, body.approval_mode or "legacy",
+                     body.upload_ids, worker_target=body.worker_target, route_by_tool=body.route_by_tool,
+                     local_model=local_model)
+
     @app.post("/v1/runs", status_code=202, dependencies=control)
     async def start_run(request: RunRequest, http_request: Request):
         if is_local_ui(http_request) and accounts.status()["selected"]:
@@ -877,7 +905,10 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
 
     async def authorize_continuation(run_id: str, request: Request):
         if (store.get(run_id)["model_provider_id"] or "").startswith("siwc-"):
-            require_local_model_access(request)
+            if request.headers.get("x-harness-cli") == "1":
+                require_local_cli(request)  # The control dependency has already verified the bearer token.
+            else:
+                require_local_model_access(request)
 
     continuation = [*control, Depends(authorize_continuation)]
 

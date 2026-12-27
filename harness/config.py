@@ -127,10 +127,17 @@ class ModelConfig:
         self._write([provider if p["id"] == provider_id else p for p in self.providers],
                     self.active_provider_id)
 
-    def activate(self, provider_id):
-        if self.provider(provider_id) is None:
+    def activate(self, provider_id, *, model: str | None = None):
+        provider = self.provider(provider_id)
+        if provider is None:
             raise KeyError(provider_id)
-        self._write(self.providers, provider_id)
+        providers = self.providers
+        if model is not None:
+            if model not in provider["models"]:
+                raise ValueError("该供应商没有配置此模型。")
+            providers = [{**p, "model": model} if p["id"] == provider_id else p for p in providers]
+        # Commit the active provider and its default model in one atomic write.
+        self._write(providers, provider_id)
 
     def delete(self, provider_id):
         if self.provider(provider_id) is None:

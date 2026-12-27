@@ -14,9 +14,51 @@ from harness.scheduler.commands import add_commands as add_schedule_commands, fi
 from harness.scheduler.triggers import ScheduleError
 
 
+DEFAULT_URL = "http://127.0.0.1:8000"
+
+
+def _model_command(args, parser) -> tuple[str | None, bool]:
+    if args.action in {"set", "use"}:
+        if not args.selector:
+            parser.error("用法：mini-harness model set <编号、模型名或供应商/模型>")
+        return args.selector, False
+    if args.selector is not None:
+        parser.error("请用引号包住含空格的模型名。")
+    if args.action in {"list", "current"}:
+        return None, args.action == "list"
+    return args.action, False
+
+
+def _print_models(state: dict, list_all: bool):
+    print("当前默认模型　" + state["current"])
+    if state["source"] == "chatgpt":
+        print("个人套餐用于本机网页和 CLI 任务。飞书需另行绑定并按会话选择。")
+        print("全局 API 默认　" + state["api_default"])
+    if list_all:
+        for row in state["models"]:
+            print(f"{'*' if row['active'] else ' '} {row['number']}. {row['label']}")
+        if state["models"]:
+            print("使用 mini-harness model set <编号> 切换。")
+        else:
+            print("请先在本机网页的模型设置中添加供应商或登录 ChatGPT。")
+
+
+def _local_token() -> str | None:
+    from harness.config import data_directory
+
+    try:
+        for line in (data_directory() / "local.env").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key == "HARNESS_API_TOKEN":
+                return value.strip()
+    except FileNotFoundError:
+        pass
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(prog="mini-harness")
-    parser.add_argument("--url", default=os.environ.get("HARNESS_URL", "http://127.0.0.1:8000"))
+    parser.add_argument("--url", default=os.environ.get("HARNESS_URL", DEFAULT_URL))
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
@@ -31,6 +73,15 @@ def main():
     local = commands.add_parser("local", help="Start the local server and workers")
     local.add_argument("--headless", action="store_true", help="Start the browser Workers without desktop control")
     commands.add_parser("workers")
+    model = commands.add_parser(
+        "model", help="查看或切换全局默认模型",
+        description="直接连接本机服务，查看或切换全局默认模型。已单独选择模型的飞书会话保持不变。",
+        epilog="示例  mini-harness model list  /  mini-harness model set 2  /  mini-harness model set ChatGPT/gpt-example",
+    )
+    model.add_argument("action", nargs="?", default="current",
+                       help="current 查看当前模型，list 查看列表，set 切换，default 恢复 API 默认。也可直接给编号或名称")
+    model.add_argument("selector", nargs="?", help="编号、模型名、供应商/模型或 chatgpt")
+    model.add_argument("--json", action="store_true", help="以 JSON 输出结果")
     add_schedule_commands(commands)
     browser = commands.add_parser("browser", help="Save a frame from a run's built-in browser")
     browser.add_argument("run_id")
@@ -86,24 +137,48 @@ def main():
                     host=args.host, port=args.port, proxy_headers=not local_ui)
         return
 
+    command = args.command
+    url = httpx.URL(args.url)
+    local = url.host in {"127.0.0.1", "localhost", "::1"} and url.scheme in {"http", "https"}
+    if command == "model":
+        selector, list_all = _model_command(args, parser)
+        if not local:
+            parser.error("模型管理命令只允许连接本机服务。")
     token = os.environ.get("HARNESS_API_TOKEN")
+    # Never forward an automatically loaded local credential to a custom URL or proxy.
+    if not token and args.url.rstrip("/") == DEFAULT_URL and command == "model":
+        token = _local_token()
     if not token:
         parser.error("Set HARNESS_API_TOKEN.")
-    with httpx.Client(timeout=180, base_url=args.url, headers={"Authorization": f"Bearer {token}"}) as client:
+    headers = {"Authorization": f"Bearer {token}"}
+    if local and command in {"approve", "resume", "compact"}:
+        headers["X-Harness-CLI"] = "1"
+    with httpx.Client(timeout=180, base_url=args.url, headers=headers, trust_env=not local) as client:
         def request(method: str, path: str, **kwargs):
             response = client.request(method, path, **kwargs)
             if response.is_error:
-                print(response.text, file=sys.stderr)
+                if command == "model" and response.status_code == 404:
+                    print("当前服务未提供本机模型管理，请检查地址和服务版本。", file=sys.stderr)
+                else:
+                    if command == "model" and response.headers.get("content-type", "").startswith("application/json"):
+                        print(response.json().get("detail", "模型切换失败。"), file=sys.stderr)
+                    else:
+                        print(response.text, file=sys.stderr)
                 raise SystemExit(1)
             return response
 
         def send(method: str, path: str, **kwargs):
             return request(method, path, **kwargs).json()
 
-        command = args.command
         try:
-            if command == "run":
-                result = send("POST", "/v1/runs", json={
+            if command == "model":
+                result = (send("GET", "/cli/model") if selector is None else
+                          send("PUT", "/cli/model", json={"selector": selector}))
+                if not args.json:
+                    _print_models(result, list_all)
+                    return
+            elif command == "run":
+                result = send("POST", "/cli/runs" if local else "/v1/runs", json={
                     "task": args.task, "worker_id": args.worker, "session_id": args.session,
                     "approval_mode": args.approval_mode, "route_by_tool": args.worker is None,
                 })

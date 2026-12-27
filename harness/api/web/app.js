@@ -1661,6 +1661,16 @@ function showFeishuStatus(data) {
 
 function showFeishuSettings(data) {
   savedFeishuConfig = data;
+  const accountSettings = modelConfig?.chatgpt?.feishu;
+  if (accountSettings) {
+    accountSettings.open_ids = data.enabled ? data.allowed_open_ids : [];
+    accountSettings.app_id = data.app_id;
+    const binding = accountSettings.binding;
+    if (binding && (binding.app_id !== data.app_id || !accountSettings.open_ids.includes(binding.open_id))) {
+      accountSettings.binding = null;
+    }
+    chatgptPanel.render();
+  }
   $("feishu-enabled").checked = data.enabled;
   $("feishu-app-id").value = data.app_id;
   $("feishu-app-secret").value = "";
@@ -2301,6 +2311,10 @@ $("task").addEventListener("input", () => {
 $("scroll").addEventListener("scroll", updateJump, { passive: true });
 $("jump-latest").addEventListener("click", scrollToEnd);
 window.addEventListener("resize", () => preserveScroll(resizeComposer));
+// Another tab or the local CLI may have switched the default while this page was in the background.
+window.addEventListener("focus", () => {
+  if (modelConfig && !$("model-dialog").open) void loadModel().catch(error => notice(error.message));
+});
 window.addEventListener("hashchange", () => select(location.hash.slice(1)));
 select(location.hash.slice(1));
 void openSettings(true);

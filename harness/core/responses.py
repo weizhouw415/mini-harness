@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 
 import httpx
 
@@ -47,7 +48,8 @@ def _usage(usage):
 
 
 class ChatGPTModel:
-    def __init__(self, accounts: Accounts, profile: str, model: str):
+    def __init__(self, accounts: Accounts, profile: str, model: str, *, authorize: Callable[[], None] | None = None):
+        self.authorize = authorize
         self.accounts, self.profile, self.model = accounts, profile, model
         # Only replay opaque reasoning for calls still present in this run's context.
         self.reasoning: dict[str, list[dict]] = {}
@@ -141,7 +143,11 @@ class ChatGPTModel:
 
     async def stream_complete(self, messages: list[dict], tools: list[dict], *,
                               on_delta: DeltaHandler | None = None) -> dict:
+        if self.authorize:
+            self.authorize()
         token = await self.accounts.access(self.profile)
+        if self.authorize:
+            self.authorize()  # A refresh may have yielded while the owner removed the binding.
         headers = {"Authorization": f"Bearer {token}", "Accept": "text/event-stream"}
         payload = self._payload(messages, tools)
         try:
