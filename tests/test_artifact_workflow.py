@@ -79,9 +79,10 @@ class ArtifactWorkflowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(body["stream"], True)
                 self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, {"bash"})
                 messages = body["messages"]
-                self.assertEqual(visual_dimensions(messages[1]), [(15, 10)])
+                upload_message = next(m for m in messages if m["role"] == "user" and isinstance(m["content"], list))
+                self.assertEqual(visual_dimensions(upload_message), [(15, 10)])
                 if not provider_calls:
-                    metadata = next(block["text"].removeprefix("Uploaded file: ") for block in messages[1]["content"]
+                    metadata = next(block["text"].removeprefix("Uploaded file: ") for block in upload_message["content"]
                                     if block.get("text", "").startswith("Uploaded file: "))
                     source = shlex.quote(json.loads(metadata)["path"])
                     message = tool_call("view", "bash", {"command": f"cp {source} chart.png && "

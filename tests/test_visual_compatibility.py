@@ -227,7 +227,8 @@ class VisualCompatibilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests), 2)
         self.assertTrue(has_images(requests[0]["messages"]))
         self.assertFalse(has_images(requests[1]["messages"]))
-        user = next(message["content"] for message in requests[1]["messages"] if message["role"] == "user")
+        user = next(message["content"] for message in requests[1]["messages"]
+                    if message["role"] == "user" and "Inspect the attachment" in message["content"])
         self.assertIn("Uploaded file:", user)
         self.assertIn("input.png", user)
         self.assertIn("do not claim to have viewed it", user)

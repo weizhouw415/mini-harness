@@ -186,6 +186,7 @@ class RunStore:
                approval_mode: ApprovalMode = "legacy", *, upload_ids: list[str] | None = None,
                worker_target: str | None = None, route_by_tool: bool = False, memory_input: str | None = None,
                run_id: str | None = None, channel: SessionChannel = "web",
+               local_model: tuple[str, str] | None = None,
                db: sqlite3.Connection | None = None) -> dict:
         run_id = run_id or uuid4().hex
         upload_ids = upload_ids or []
@@ -221,6 +222,11 @@ class RunStore:
                     raise Conflict("Send new messages through the session's original channel.")
                 provider_id = session["provider_id"]
                 model_id = session["model_id"]
+            # Pin the explicit local choice to this run, never to the session or external API.
+            if local_model:
+                if channel != "web":
+                    raise Conflict("Local models require the Web UI.")
+                provider_id, model_id = local_model
             workspace_id = session_id
             created = now()
             try:

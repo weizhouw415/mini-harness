@@ -436,6 +436,8 @@ class OpenAICompatible:
 
 
 def llm_for_provider(llm: LLM, provider_id: str | None, *, session_id: str | None = None, model_id: str | None = None) -> LLM:
+    if (provider_id or "").startswith("siwc-"):
+        raise ModelError("ChatGPT 套餐不可用于后台模型请求。")
     if isinstance(llm, OpenAICompatible) and (provider_id or session_id):
         return OpenAICompatible(llm.config, provider_id=provider_id or llm.provider_id,
                                 session_id=session_id or llm.session_id, model_id=model_id or llm.model_id)

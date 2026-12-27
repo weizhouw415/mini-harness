@@ -215,6 +215,7 @@ def main(*, headless: bool = False):
     _load_local_config(data_dir / "local.env", env)
     _ensure_feishu_dependencies(env)
     _ensure_schedule_dependencies(env)
+    _ensure_dependencies(env, {"jwt": "pyjwt", "cryptography": "pyjwt", "filelock": "filelock"}, "ChatGPT")
 
     desktop = not headless and sys.platform in {"darwin", "win32"}
     worker_env = env.copy()

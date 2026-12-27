@@ -196,7 +196,8 @@ class BackgroundTaskService:
     async def _wake_agent(self, task: dict, status: str, exit_code: int | None, output: str) -> None:
         try:
             parent = self.store.get(task["run_id"])
-            if parent["status"] == "cancelled":
+            # A detached job must not wake a personal plan or silently switch to the API key.
+            if parent["status"] == "cancelled" or (parent.get("model_provider_id") or "").startswith("siwc-"):
                 with self.store.connect() as db:
                     db.execute("UPDATE background_tasks SET notified=1 WHERE id=?", (task["id"],))
                 return

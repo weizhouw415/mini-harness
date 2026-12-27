@@ -342,3 +342,29 @@
 #model-dialog .provider-model-add { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
 #model-dialog .provider-model-add input { min-width: 0; flex: 1; }
 #model-dialog #provider-probe-result { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+
+#model-dialog #plan-card { margin: 0 0 16px; }
+#plan-card:has(#plan-badge:not([hidden])) { border-color: var(--accent); }
+#plan-card .provider-heading, #plan-card .provider-actions { flex-wrap: wrap; align-items: center; }
+.plan-link, #plan-indicator a { font-size: 12px; color: var(--accent); text-decoration: none; }
+.plan-link:hover, #plan-indicator a:hover { text-decoration: underline; }
+#plan-card .provider-heading .plan-link { margin-left: auto; }
+#plan-card .provider-active { max-width: 100%; overflow-wrap: anywhere; }
+#plan-card .primary:disabled { background: var(--soft); color: var(--accent); opacity: 1; }
+#model-dialog #plan-card .plan-signin {
+  color: var(--surface); background: var(--ink); border-color: transparent; border-radius: 20px;
+  font-size: 13px; font-weight: 600; padding: 8px 16px;
+}
+#model-dialog #plan-card .plan-signin:hover { opacity: .88; }
+#plan-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 10px; }
+#model-dialog #plan-choices label { min-width: 0; margin: 2px 0 14px; font-size: 12px; color: var(--muted); }
+#plan-choices select {
+  width: 100%; margin-top: 5px; display: block; padding: 8px; color: var(--ink);
+  background: var(--canvas); border: 1px solid var(--line); border-radius: 8px; text-overflow: ellipsis;
+}
+#plan-status { margin: 12px 0 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+#plan-status.plan-error { color: var(--danger); }
+#plan-indicator { position: relative; color: var(--muted); font-size: 12px; padding: 0 4px 6px; }
+#plan-indicator a { margin-left: 6px; }
+#plan-welcome p { line-height: 1.7; color: var(--muted); }
+#plan-welcome .dialog-actions { align-items: center; gap: 16px; }

@@ -19,6 +19,7 @@ from harness.core.llm import (
     LLM, ContextOverflowError, ModelError, ModelRetries, OpenAICompatible, TransientModelError, UnsupportedImageInput,
     llm_for_provider,
 )
+from harness.core.responses import ChatGPTModel
 from harness.core.multimodal import artifact_block, has_visual_result, persist_content
 from harness.execution.computer_cli import BROWSER_HELP, COMPUTER_HELP, parse_computer_command
 from harness.execution.protocol import MAX_BASH_TIMEOUT
@@ -44,7 +45,8 @@ ASSISTANT_DELTA_INTERVAL = 0.15
 
 class Agent:
     def __init__(self, settings: Settings, store: RunStore, workers: WorkerManager, llm: LLM, *,
-                 capability_config=None, memory_store=None, memory_config=None):
+                 capability_config=None, memory_store=None, memory_config=None, chatgpt=None):
+        self.chatgpt = chatgpt
         self.settings, self.store, self.workers, self.llm = settings, store, workers, llm
         self.capability_config = capability_config
         self.memory_store, self.memory_config = memory_store, memory_config
@@ -172,7 +174,14 @@ class Agent:
         run_id = run["id"]
         if self.schedule_service and self.schedule_service.delivers_to_feishu(run_id):
             run = {**run, "delivery_channel": "feishu"}
-        llm = llm_for_provider(self.llm, run["model_provider_id"], session_id=run["session_id"], model_id=run["model_id"])
+        provider = run["model_provider_id"]
+        plan_run = (provider or "").startswith("siwc-")
+        if plan_run:
+            if not self.chatgpt or run["channel"] != "web":
+                raise ModelError("ChatGPT 套餐仅支持本机 Web 界面发起的任务。")
+            llm = ChatGPTModel(self.chatgpt, provider, run["model_id"])
+        else:
+            llm = llm_for_provider(self.llm, provider, session_id=run["session_id"], model_id=run["model_id"])
         snapshots = [event["data"] for event in self.store.events(run_id, include_deltas=False)
                      if event["type"] == "capability_snapshot"]
         enabled = snapshots[0] if snapshots else (dict(self.capability_config.values) if self.capability_config
@@ -204,9 +213,10 @@ class Agent:
                 if not latest["calls"]:
                     output = latest["message"]["content"]
                     self.store.transition(run_id, {"running"}, "completed", output=output,
-                                          memory_extract=bool(self.memory_config and self.memory_config.values["enabled"]
+                                          memory_extract=bool(not plan_run and self.memory_config
+                                                              and self.memory_config.values["enabled"]
                                                               and self.memory_config.values["automatic"]),
-                                          skill_review="auto")
+                                          skill_review=False if plan_run else "auto")
                     return
                 if not await self._deliver(run, capabilities, latest["calls"], events, enabled,
                                            routed_workers=routed_workers):
@@ -316,9 +326,10 @@ class Agent:
     async def _complete_turn(self, run_id: str, messages: list[dict], cli_capabilities: dict | None = None, *,
                              llm: LLM | None = None):
         events = self.store.events(run_id, include_deltas=False)
-        tools = build_tools(cli_capabilities, image_input_supported=not image_input_unavailable(events),
-                            max_tool_seconds=self.settings.max_tool_seconds if self.settings else MAX_BASH_TIMEOUT)
         llm = self.llm if llm is None else llm
+        tools = build_tools(cli_capabilities, image_input_supported=not image_input_unavailable(events),
+                            max_tool_seconds=self.settings.max_tool_seconds if self.settings else MAX_BASH_TIMEOUT,
+                            auto_notify=not isinstance(llm, ChatGPTModel))
         stream_complete = getattr(llm, "stream_complete", None)
         retries = ModelRetries()
         while True:

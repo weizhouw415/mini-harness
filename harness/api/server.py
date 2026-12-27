@@ -18,6 +18,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from harness.api.chatgpt import Selection, chatgpt_router
+from harness.siwc import Accounts
 from harness.artifacts.files import MAX_FILE_BYTES, MAX_UPLOADS, file_name
 from harness.channels.feishu import FeishuService, FeishuSettings, MAX_TASK_LENGTH
 from harness.channels.feishu_registration import FeishuRegistration, RegistrationMode
@@ -49,6 +51,10 @@ class RunRequest(BaseModel):
     upload_ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(
         default_factory=list, max_length=MAX_UPLOADS,
     )
+
+
+class PlanRunRequest(RunRequest):
+    chatgpt: Selection
 
 
 class ScheduleRequest(BaseModel):
@@ -151,6 +157,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     store = RunStore(settings.data_dir)
     keep_awake = KeepAwake(settings.data_dir, local_ui=local_ui)
     model_config = ModelConfig(settings)
+    accounts = Accounts(settings.data_dir) if local_ui else None
     capability_config = CapabilityConfig(settings)
     memory_config = MemoryConfig(settings)
     memory_store = MemoryStore(store)
@@ -173,7 +180,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     migrate_skill_catalog(settings.data_dir / "skills", settings.skills_dir)
     llm = llm if llm is not None else OpenAICompatible(model_config)
     agent = Agent(settings, store, workers, llm, capability_config=capability_config,
-                  memory_store=memory_store, memory_config=memory_config)
+                  memory_store=memory_store, memory_config=memory_config, chatgpt=accounts)
     memory_jobs = MemoryJobs(store, memory_store, llm, memory_config)
     skill_jobs = SkillReviewJobs(store, llm, settings.skills_dir)
     schedules = ScheduleService(store, agent)
@@ -186,7 +193,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     def start(task: str, session_id: str | None, worker_id: str | None,
               approval_mode: Literal["manual", "auto", "allow", "legacy"] = "legacy",
               upload_ids: list[str] | None = None, *, worker_target: WorkerTarget | None = None,
-              route_by_tool: bool = False,
+              route_by_tool: bool = False, local_model: tuple[str, str] | None = None,
               memory_input: str | None = None, run_id: str | None = None, channel: SessionChannel = "web"):
         if upload_ids and not task.strip():
             task = "请查看我上传的附件。"
@@ -199,7 +206,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         run = store.create(task, session_id, worker_id, approval_mode, upload_ids=upload_ids,
                            worker_target=worker_target, route_by_tool=route_by_tool,
                            memory_input=memory_input if memory_input is not None else task,
-                           run_id=run_id, channel=channel)
+                           run_id=run_id, channel=channel, local_model=local_model)
         agent.schedule(run["id"])
         return store.get(run["id"], include_files=True)
 
@@ -254,6 +261,8 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             yield
         finally:
             keep_awake.stop()
+            if accounts:
+                await accounts.stop()
             await feishu_registration.stop()
             await feishu.stop()
             await task_jobs.stop()
@@ -333,6 +342,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         "index.html": "text/html",
         "logo.svg": "image/svg+xml",
         "app.js": "text/javascript",
+        "chatgpt.js": "text/javascript",
         "schedule.js": "text/javascript",
         "schedule.css": "text/css",
         "tasks.js": "text/javascript",
@@ -364,17 +374,33 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         }, headers={"Cache-Control": "no-store"})
 
     def providers_status():
+        plan = accounts.status() if accounts else None
         return JSONResponse({
+            "chatgpt": plan,
             "providers": [{"id": p["id"], "name": p["name"], "model": p["model"],
                            "base_url": p["base_url"], "models": p["models"], "has_api_key": bool(p["api_key"])}
                           for p in model_config.providers],
             "active_provider_id": model_config.active_provider_id,
-            "configured": bool(model_config.values["model"]),
+            "configured": plan["ready"] if plan and plan["selected"] else bool(model_config.values["model"]),
         }, headers={"Cache-Control": "no-store"})
 
     def require_local_model_access(request: Request):
         if not is_local_ui(request):
             raise HTTPException(403, "Open the Web UI on the local server's loopback address.")
+
+    if accounts:
+        app.include_router(chatgpt_router(accounts, require_local_model_access))
+
+        @app.post("/ui/chatgpt/runs", status_code=202, include_in_schema=False)
+        async def plan_run(request: Request, body: PlanRunRequest):
+            require_local_model_access(request)
+            choice = body.chatgpt
+            if choice.model_dump() != accounts.status()["selected"]:
+                raise HTTPException(409, "模型设置已更改，请刷新页面后重试。")
+            accounts.check_model(choice.id, choice.model)
+            return start(body.task, body.session_id, body.worker_id, body.approval_mode or "legacy",
+                         body.upload_ids, worker_target=body.worker_target, route_by_tool=body.route_by_tool,
+                         local_model=(choice.id, choice.model))
 
     @app.get("/v1/settings/feishu", dependencies=control)
     async def read_feishu_settings():
@@ -641,6 +667,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         require_local_model_access(request)
         require_provider(provider_id)
         model_config.activate(provider_id)
+        accounts.use_api()
         return providers_status()
 
     @app.delete("/ui/providers/{provider_id}", include_in_schema=False)
@@ -682,7 +709,9 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         return await asyncio.to_thread(store.add_upload, name, bytes(content))
 
     @app.post("/v1/runs", status_code=202, dependencies=control)
-    async def start_run(request: RunRequest):
+    async def start_run(request: RunRequest, http_request: Request):
+        if is_local_ui(http_request) and accounts.status()["selected"]:
+            raise HTTPException(409, "当前已选择 ChatGPT 套餐，请刷新页面后重试。")
         return start(request.task, request.session_id, request.worker_id, request.approval_mode or "legacy",
                      request.upload_ids, worker_target=request.worker_target, route_by_tool=request.route_by_tool)
 
@@ -846,18 +875,24 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
             raise NotFound("Artifact not found.")
         return FileResponse(path, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
-    @app.post("/v1/runs/{run_id}/approve", status_code=202, dependencies=control)
+    async def authorize_continuation(run_id: str, request: Request):
+        if (store.get(run_id)["model_provider_id"] or "").startswith("siwc-"):
+            require_local_model_access(request)
+
+    continuation = [*control, Depends(authorize_continuation)]
+
+    @app.post("/v1/runs/{run_id}/approve", status_code=202, dependencies=continuation)
     async def decide(run_id: str, request: ApprovalRequest):
         return decide_approval(run_id, request)
 
-    @app.patch("/v1/runs/{run_id}/approval-mode", dependencies=control)
+    @app.patch("/v1/runs/{run_id}/approval-mode", dependencies=continuation)
     async def change_approval_mode(run_id: str, request: ApprovalModeRequest):
         run, requeued = store.update_approval_mode(run_id, request.approval_mode)
         if requeued:
             agent.schedule(run_id)
         return run
 
-    @app.post("/v1/runs/{run_id}/resume", status_code=202, dependencies=control)
+    @app.post("/v1/runs/{run_id}/resume", status_code=202, dependencies=continuation)
     async def resume_run(run_id: str):
         store.get(run_id)
         store.transition(run_id, {"paused"}, "queued")
@@ -868,7 +903,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     async def cancel_run(run_id: str):
         return await cancel_task(run_id)
 
-    @app.post("/v1/runs/{run_id}/compact", status_code=202, dependencies=control)
+    @app.post("/v1/runs/{run_id}/compact", status_code=202, dependencies=continuation)
     async def compact_run(run_id: str):
         run = store.get(run_id)
         if run["status"] not in {"queued", "running", "paused", "awaiting_approval"}:
