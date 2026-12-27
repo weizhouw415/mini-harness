@@ -13,6 +13,7 @@ import json
 import logging
 import re
 
+from harness.core.multimodal import model_result
 from harness.memory.working import PROMPT, bounded_group, parse_state, working_checkpoint
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,8 @@ async def summarize_previous(previous: list[dict], llm, store) -> dict:
             if event["type"] == "assistant" and isinstance(data.get("message"), dict):
                 data = {**data, "message": {key: value for key, value in data["message"].items()
                                              if key != "reasoning_content"}}
+            elif event["type"] == "tool_result":
+                data = {**data, "result": model_result(data, latest=False)}
             trace.append(data)
         source = json.dumps({"task": prior["task"], "status": prior["status"], "error": prior["error"],
                              "output": prior["output"], "trace": bounded_group(trace)}, ensure_ascii=False)
@@ -104,7 +107,7 @@ async def compact_context(run: dict, events: list[dict], previous: list[dict], l
                           reason: str, truncate: bool = False) -> dict:
     """Compact the session history and the current run, then record how to build messages."""
     summaries = await summarize_previous(previous, llm, store) if previous else {}
-    await working_checkpoint(run, events, 0, llm, store)
+    await working_checkpoint(run, events, 0, llm, store, previous=previous)
     previous_compaction = latest_compaction(events)
     truncate = bool(truncate or (previous_compaction and previous_compaction.get("truncate")))
     data = {"reason": reason, "previous": summaries, "truncate": truncate}

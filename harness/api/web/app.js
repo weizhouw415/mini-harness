@@ -148,6 +148,7 @@ function approvalHint() {
 }
 
 function computerTargetName(args) {
+  if (typeof args?.action === "string" && args.action.startsWith("chrome_")) return "共享 Chrome";
   return Object.hasOwn(computerTargetNames, args?.target) ? computerTargetNames[args.target] : "";
 }
 
@@ -776,6 +777,8 @@ const traceIcons = {
   close: "m6 6 12 12M18 6 6 18",
 };
 const traceActions = {
+  connect: "请求共享标签页", tabs: "查看共享标签页", use: "选择共享标签页", disconnect: "结束共享",
+  state: "查看界面控件", apps: "查看运行中的应用", open_app: "打开应用", click_ref: "点击控件", fill: "填写控件",
   screenshot: "截取屏幕", screen_info: "查看屏幕信息", observe: "观察屏幕", navigate: "打开网页", click: "点击",
   double_click: "双击", right_click: "右键点击", move: "移动指针", drag: "拖动",
   type: "输入文字", scroll: "滚动页面", key: "按键", press: "按键", download: "下载文件", upload: "上传文件",
@@ -831,12 +834,14 @@ function refreshTraceStep(step, status) {
   const args = step.args || {};
   const result = step.result || {};
   const [tone, label] = traceStepState(step, status);
-  const action = Object.hasOwn(traceActions, args.action) ? traceActions[args.action] : "操作电脑";
+  const verb = typeof args.action === "string" ? args.action.replace(/^chrome_/, "") : "";
+  const action = Object.hasOwn(traceActions, verb) ? traceActions[verb] : "操作电脑";
   const target = computerTargetName(args);
   const computerTitle = target ? target + " · " + action : action;
   step.title.textContent = step.tool === "bash" ? (tone === "working" ? "正在运行" : step.started ? "已运行" : "请求运行") : guiTools.has(step.tool) ? computerTitle : step.tool || "工具操作";
-  step.caption.textContent = result.error || args.command || args.url || args.path || args.key || args.selector
-    || result.title || result.url || result.path || "";
+  step.caption.textContent = result.error || args.command || args.url || args.path || args.key || args.selector || args.app || args.ref
+    || result.title || result.url || result.path
+    || (args.action === "chrome_connect" && tone === "working" ? "请在 Chrome 中选择要共享的标签页" : "");
   step.caption.hidden = !step.caption.textContent;
   step.state.textContent = label;
   step.state.dataset.tone = tone;

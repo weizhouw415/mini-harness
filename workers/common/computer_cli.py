@@ -11,14 +11,23 @@ async def run_computer_cli(
     workspace: Path, action: dict, execute: Callable[[dict], Awaitable[dict]], *,
     observe: bool, output: str | None,
 ) -> dict:
+    action = dict(action)
+    return_state = action.pop("return_state", False)
     parts = None
     if output is not None:
         if action.get("action") != "screenshot":
             raise ValueError("Only screenshot supports saving a capture to a workspace output path.")
         parts = screenshot_output_path(output)
     result = await execute(action)
-    if observe and "image" not in result:
-        capture = {"action": "observe"}
+    if return_state or (observe and "image" not in result):
+        # Let the UI process queued input and animate sheets before taking the post-action view.
+        if action["action"].removeprefix("chrome_") not in {"state", "screen_info", "apps", "use"}:
+            await asyncio.sleep(0.3)
+        capture = {"action": "state" if return_state else "observe"}
+        if return_state and action["action"] == "open_app" and result.get("bundle_id"):
+            capture["expected_bundle_id"] = result["bundle_id"]
+        if action["action"].startswith("chrome_"):
+            capture["action"] = "chrome_" + capture["action"]
         if "target" in action:
             capture["target"] = action["target"]
         try:

@@ -1,4 +1,4 @@
-"""Run computer actions in a private headless Chromium context."""
+"""Run private Chromium sessions and page-scoped actions for authorized tabs."""
 
 from __future__ import annotations
 
@@ -6,26 +6,116 @@ import asyncio
 import contextlib
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from workers.common.actions import GUI_ACTIONS, point_fields, scroll_deltas, text_field
+from workers.common.actions import GUI_ACTIONS, STATE_ACTIONS, point_fields, scroll_deltas, text_field
+from workers.common.ui_state import STALE, Controls, label
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, BrowserContext, Page, Playwright
 
 
-BROWSER_ACTIONS = (*GUI_ACTIONS, "observe", "navigate", "press", "download", "upload")
+BROWSER_ACTIONS = (*GUI_ACTIONS, *STATE_ACTIONS, "observe", "navigate", "press", "download", "upload")
 VIEWPORT = {"width": 1280, "height": 720}
 CLICK_OPTIONS = {"double_click": {"click_count": 2}, "right_click": {"button": "right"}}
+EDITABLE_ROLES = {"textbox", "searchbox", "combobox", "spinbutton"}
+CONTROL_ROLES = EDITABLE_ROLES | {
+    "button", "checkbox", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "option",
+    "radio", "switch", "tab", "treeitem", "slider", "listbox",
+}
+
+
+class BrowserControls(Controls):
+    """Invalidate references even on a reload to the very same URL."""
+
+    _page: Page | None = None
+    document = 0
+
+    def bind(self, page: Page | None) -> None:
+        if self._page is page:
+            return
+        if self._page is not None:
+            self._page.remove_listener("framenavigated", self._navigated)
+        self.reset()
+        self._page = page
+        if page is not None:
+            page.on("framenavigated", self._navigated)
+
+    def _navigated(self, frame) -> None:
+        if self._page is not None and frame == self._page.main_frame:
+            self.document += 1
+            self.reset()
 
 
 @dataclass
 class BrowserSession:
     context: BrowserContext | None = None
     page: Page | None = None
+    controls: BrowserControls = field(default_factory=lambda: BrowserControls("b"))
+
+
+async def _accessible_rows(page: Page):
+    # Never serialize the raw tree. Playwright includes *unmasked* input values
+    # in text and frame URLs in baseURI. Only project explicit display fields.
+    nodes = await page.aria_snapshot_json(mode="ai", timeout=5000)
+    pending = [(node, 1) for node in reversed(nodes)]
+    rows = [("RootWebArea", None)]
+    while pending:
+        node, depth = pending.pop()
+        role = node["role"]
+        editable = role in EDITABLE_ROLES
+        name = node.get("name", "")
+        if not name and not editable:
+            name = node.get("text", "")
+        target = None
+        if (node.get("ref") and not node.get("disabled") and
+                (role in CONTROL_ROLES or node.get("cursor") == "pointer")):
+            target = (page, page.url, node["ref"], role, name)
+        flags = [key for key in ("disabled", "checked", "selected", "expanded", "pressed", "required", "invalid")
+                 if node.get(key) is True]
+        if node.get("active"):
+            flags.append("focused")
+        if node.get("checked") == "mixed":
+            flags.append("mixed")
+        if role != "generic" or name or target:
+            text = " ".join(filter(None, (role, label(name), *flags)))
+            rows.append(("  " * min(depth, 32) + text, target))
+            depth += 1
+        if not editable:
+            pending.extend((child, depth) for child in reversed(node.get("children", [])))
+    return rows
+
+
+async def _act_on_control(page: Page, target: tuple, action: dict) -> dict:
+    original, url, ref, role, name = target
+    if page is not original or page.url != url:
+        raise ValueError(STALE)
+    if action["action"] == "fill" and role not in EDITABLE_ROLES:
+        raise ValueError("Choose an editable control from state")
+    # A new element with the same name has a different Playwright ref. Recheck
+    # identity, then hold that exact node through input even for duplicate names.
+    if not any(current == target for _, current in await _accessible_rows(page)):
+        raise ValueError(STALE)
+    element = await page.get_by_ref(ref).element_handle(timeout=2000)
+    try:
+        result = {"ok": True, "control": f"{role} {label(name)}"}
+        if action["action"] == "fill":
+            value = text_field(action, "text", allow_empty=True, limit=4096)
+            await element.fill(value, timeout=2000)
+            try:
+                result["value_matches"] = await element.evaluate(
+                    "(el, expected) => (el.value ?? el.innerText) === expected", value)
+            except Exception:
+                result["observation_error"] = "Field could not be checked after filling."
+        else:
+            await element.click(timeout=2000)
+        return result
+    finally:
+        with contextlib.suppress(Exception):
+            await element.dispose()
 
 
 class BrowserController:
@@ -112,12 +202,10 @@ class BrowserController:
         if name == "screen_info":
             return {"target": "browser", **VIEWPORT}
         page = await self._get_page(session)
-        if name in {"screenshot", "observe"}:
-            return {
-                "image": await page.screenshot(type="png", timeout=15_000),
-                "mime_type": "image/png", **VIEWPORT,
-                "url": page.url, "title": await page.title(),
-            }
+        if name in {"navigate", "download", "upload"}:
+            session.controls.consume(action)
+        else:
+            return await self.page_action(page, session.controls, action)
         if name == "navigate":
             address = text_field(action, "url")
             url = urlsplit(address)
@@ -125,12 +213,45 @@ class BrowserController:
                 raise ValueError("URL must use HTTP or HTTPS")
             response = await page.goto(address, wait_until="domcontentloaded")
             return {"url": page.url, "status": response.status if response else None}
+        if name == "download":
+            return await self._download(workspace, page, action)
+        path = self._workspace_path(workspace, text_field(action, "path"))
+        if not path.is_file():
+            raise ValueError("Upload source must be a file in the run workspace")
+        await page.locator(text_field(action, "selector")).set_input_files(path)
+        return {"path": path.relative_to(workspace).as_posix(), "size": path.stat().st_size}
+
+    @classmethod
+    async def page_action(cls, page: Page, controls: BrowserControls, action: dict) -> dict:
+        """Operate one already-selected page. No workspace or browser lifecycle access."""
+        name = action["action"]
+        target = controls.consume(action)
+        if name == "state":
+            controls.bind(page)
+            url, document = page.url, controls.document
+            rows = await _accessible_rows(page)
+            title = await page.title()
+            if page.url != url or document != controls.document:
+                raise ValueError(STALE)
+            return {"url": url, "title": title,
+                    **controls.describe(rows, scope=(page, url, document), full=action.get("full", False))}
+        if name in {"click_ref", "fill"}:
+            return await _act_on_control(page, target, action)
+        if name in {"screenshot", "observe", "screen_info"}:
+            viewport = page.viewport_size or await page.evaluate("({width: innerWidth, height: innerHeight})")
+            if name == "screen_info":
+                return viewport
+            return {
+                "image": await page.screenshot(type="png", timeout=15_000, scale="css"),
+                "mime_type": "image/png", "width": viewport["width"], "height": viewport["height"],
+                "url": page.url, "title": await page.title(),
+            }
         if name in {"click", "double_click", "right_click"}:
-            await self._click(page, action)
+            await cls._click(page, action)
         elif name == "move":
             await page.mouse.move(*point_fields(action))
         elif name == "drag":
-            await self._drag(page, action)
+            await cls._drag(page, action)
         elif name == "type":
             value = text_field(action, "text", allow_empty=True, limit=100_000)
             if "selector" in action:
@@ -148,14 +269,8 @@ class BrowserController:
                 await page.locator(text_field(action, "selector")).press(key)
             else:
                 await page.keyboard.press(key)
-        elif name == "download":
-            return await self._download(workspace, page, action)
-        elif name == "upload":
-            path = self._workspace_path(workspace, text_field(action, "path"))
-            if not path.is_file():
-                raise ValueError("Upload source must be a file in the run workspace")
-            await page.locator(text_field(action, "selector")).set_input_files(path)
-            return {"path": path.relative_to(workspace).as_posix(), "size": path.stat().st_size}
+        else:
+            raise ValueError(f"Unsupported page action: {name}")
         return {"ok": True}
 
     async def frame(self, session: BrowserSession) -> dict:
@@ -189,6 +304,7 @@ class BrowserController:
 
     @staticmethod
     async def close_session(session: BrowserSession) -> None:
+        session.controls.bind(None)
         context, session.context = session.context, None
         session.page = None
         if context is not None:

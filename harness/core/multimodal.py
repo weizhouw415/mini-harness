@@ -23,6 +23,57 @@ def has_visual_result(result: dict) -> bool:
     )) or bool(result.get("artifact") and result.get("mime_type") in RASTER_MIME)
 
 
+def ui_history(assistants: list[dict], results: dict) -> dict[str, bool]:
+    """Map required calls to whether their delta has a visible, earlier baseline."""
+    snapshots = {}
+    visible = {}
+    for entry in assistants:
+        for call in entry["calls"]:
+            call_id = call["call_id"]
+            data = results.get(call_id, {})
+            result = data.get("result", {})
+            if data.get("tool") not in {"computer_use", "browser_use"} or not result.get("state_id"):
+                continue
+            revision = result["state_id"]
+            base = result.get("state_base") if "state_diff" in result else None
+            snapshots[revision] = (call_id, base if base in snapshots else None)
+            if entry is not assistants[-1]:
+                continue
+            while revision:
+                key, revision = snapshots[revision]
+                if key in visible:
+                    break
+                visible[key] = revision is not None
+    return visible
+
+
+def model_result(data: dict, *, latest: bool, use_diff: bool = False) -> dict:
+    """Keep the complete trace on disk, without replaying duplicate GUI data or obsolete controls."""
+    result = data["result"]
+    if data.get("tool") not in {"computer_use", "browser_use"}:
+        return result
+    visible = dict(result)
+    if visible.get("artifact"):
+        visible.pop("artifact")
+        for block in visible.pop("content", []):
+            if block.get("type") == "image" and block.get("artifact_id"):
+                visible["artifact_id"] = block["artifact_id"]
+        visible["screenshot"] = True
+    if "state" in visible:
+        if latest and use_diff and "state_diff" in visible:
+            visible.pop("state")
+        else:
+            visible.pop("state_diff", None)
+            visible.pop("state_base", None)
+            if not latest:
+                visible.pop("state_id", None)
+                visible["state"] = "[past UI snapshot omitted]"
+    # The CLI's stdout is a JSON rendering of fields already present at the top level.
+    if "ok" in visible or "state" in result or "screenshot" in visible or "apps" in visible:
+        visible.pop("stdout", None)
+    return visible
+
+
 def persist_content(store: RunStore, run_id: str, blocks: list, *, preview_prefix: str = "previews") -> list[dict]:
     content = []
     for block in blocks[:32]:

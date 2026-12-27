@@ -8,11 +8,14 @@ from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
 from harness.artifacts.files import workspace_path
-from workers.common.actions import SCROLL_DIRECTIONS
+from workers.common.actions import CHROME_ACTIONS, CHROME_SESSION_ACTIONS, SCROLL_DIRECTIONS, app_name
 
 _SCREEN_COMMANDS = """\
   screenshot [--output PATH]                 Capture the screen and optionally save it in the workspace.
   observe                                   Capture the current view.
+  state [--full]                            Inspect controls. --full requests a fresh full tree.
+  click --ref REF                           Press a control from the latest state.
+  fill --ref REF TEXT                       Replace a field's value without submitting it.
   screen-info                               Show the screen or viewport dimensions.
   click|double-click|right-click X Y          Click a coordinate.
   move X Y                                  Move the pointer.
@@ -32,32 +35,58 @@ _BROWSER_COMMANDS = """\
   upload --selector CSS PATH                 Upload a workspace file through a browser element.
 """
 
-_GUI_OPTIONS = """Use --observe to capture the resulting view. Paths are relative to the run workspace.
+_GUI_OPTIONS = """Add --state for fresh controls after an action, or --observe for a screenshot.
+Use state --observe for both. Refresh after input. state_diff updates state_base using +/- lines.
+Only unchanged or re-observed references remain valid. If controls are missing, use the screenshot.
+Verify the recipient and content before a separate send/submit action. Do not repeat an action if only
+the observation failed. Screenshots arrive inline. Only --output writes a file in the target's workspace.
 Screenshot output accepts PNG, JPEG, and WebP. Quote text, selectors, and URLs with shell
 metacharacters. Submit each command separately. Use -- before a positional argument beginning with --.
 """
 
-COMPUTER_HELP = f"""Usage: harness computer [--target browser|desktop] COMMAND [ARGS] [--observe]
+COMPUTER_HELP = f"""Usage: harness computer [--target browser|desktop] COMMAND [ARGS] [--state|--observe]
 
 {_SCREEN_COMMANDS}{_BROWSER_COMMANDS}
+macOS desktop only:
+  apps                                      List running GUI apps and bundle identifiers.
+  open-app NAME                             Activate an installed application by name or bundle ID.
+
 Use harness browser for web pages. For runs that select an environment per tool, computer
-controls the local desktop by default. Pinned runs default to their own environment.
+controls the local desktop by default, with a separate workspace from Bash. Pinned runs default to their own environment.
 {_GUI_OPTIONS}"""
 
-BROWSER_HELP = f"""Usage: harness browser COMMAND [ARGS] [--observe]
+BROWSER_HELP = f"""Usage: harness browser COMMAND [ARGS] [--state|--observe]
 
 {_SCREEN_COMMANDS}{_BROWSER_COMMANDS}
 Control the run's private Chromium page. It shares a workspace with Bash in runs that
 select an environment per tool.
 {_GUI_OPTIONS}"""
 
-_INVOCATION = re.compile(r"\A[ \t]*harness[ \t]+(computer|browser)(?=$|[^\w./-])")
+CHROME_HELP = """Usage: harness chrome COMMAND [ARGS] [--state|--observe]
+
+Only when the user requests an existing Chrome tab, on a desktop with Playwright Extension:
+  connect                   Ask the user to select tabs in Chrome within 90 seconds.
+  tabs                      List the shared HTTP(S) tabs and their run-local IDs.
+  use ID [--state]          Select one shared tab for this run, without changing desktop focus.
+  state [--full]            Inspect the selected tab. --full requests a new full tree.
+  click --ref c1 [--state]  Click a control from that tab's latest state.
+  fill --ref c2 TEXT        Replace a field without submitting.
+  disconnect                Release shared tabs. Leave Chrome and its tabs open.
+
+Also supports screenshot, observe, screen-info, click|double-click|right-click X Y, move X Y,
+drag X Y END_X END_Y, key KEY, type TEXT and scroll DIRECTION AMOUNT [--x X --y Y].
+Add --state or --observe to an input command. Only the user may approve in Chrome.
+Use a standalone command. For private browsing use harness browser.
+"""
+
+_INVOCATION = re.compile(r"\A[ \t]*harness[ \t]+(computer|browser|chrome)(?=$|[^\w./-])")
 _POINT_KEYS = ("x", "y", "end_x", "end_y")
 _CLICKS = {"click", "double-click", "right-click"}
 _BROWSER_ONLY = {"navigate", "download", "upload"}
 _OPTIONS = {
     "screenshot": {"output"},
-    "click": {"selector"},
+    "click": {"selector", "ref"},
+    "fill": {"ref"},
     "double-click": {"selector"},
     "right-click": {"selector"},
     "type": {"selector"},
@@ -66,9 +95,9 @@ _OPTIONS = {
     "download": {"selector", "path", "output"},
     "upload": {"selector", "path"},
 }
-_COMMANDS = {*_OPTIONS, "observe", "screen-info", "move", "drag", "navigate"}
-_FLAGS = {"help", "observe"}
-_VALUE_OPTIONS = {"target", "selector", "output", "path", "x", "y"}
+_COMMANDS = {*_OPTIONS, "observe", "screen-info", "move", "drag", "navigate", "apps", "open-app", "state"}
+_FLAGS = {"help", "observe", "state", "full"}
+_VALUE_OPTIONS = {"target", "selector", "ref", "output", "path", "x", "y"}
 _LITERAL_ERROR = "Use one literal GUI command without shell expansions, pipes, or redirects."
 
 
@@ -201,9 +230,15 @@ def parse_computer_command(command: str) -> ComputerCommand | None:
     if options.pop("help", False) or not values or values == ["help"]:
         return ComputerCommand(action=None, entrypoint=entrypoint)
     name, *args = values
-    if name not in _COMMANDS:
+    chrome = entrypoint == "chrome"
+    if name not in _COMMANDS and not (chrome and name in CHROME_SESSION_ACTIONS):
         raise ValueError(f"Unknown {entrypoint} command: {name}. Run harness {entrypoint} --help.")
     target = options.pop("target", None)
+    if chrome:
+        if (target is not None or {"selector", "path", "output"} & options.keys()
+                or "chrome_" + name.replace("-", "_") not in CHROME_ACTIONS):
+            raise ValueError("Use harness chrome --help for supported shared tab commands.")
+        target = "desktop"
     if target is not None and target not in {"browser", "desktop"}:
         raise ValueError("Computer target must be browser or desktop.")
     if entrypoint == "browser":
@@ -211,12 +246,33 @@ def parse_computer_command(command: str) -> ComputerCommand | None:
             raise ValueError("Harness browser operates the private browser. Use harness computer for the desktop.")
         target = "browser"
     observe = bool(options.pop("observe", False))
+    return_state = options.pop("state", False)
+    full = options.pop("full", False)
+    if full and name != "state":
+        raise ValueError("Use --full only with state.")
+    if name in {"connect", "tabs", "disconnect"} and (return_state or observe):
+        raise ValueError("Select a shared tab with harness chrome use ID --state first.")
+    if return_state and (observe or name in {"screenshot", "observe", "state", "screen-info", "apps"}):
+        raise ValueError("Use --state alone after an action, or state --observe for both views.")
     extra = options.keys() - _OPTIONS.get(name, set())
     if extra:
         raise ValueError(f"Computer command {name} does not accept --{sorted(extra)[0]}.")
 
     action: dict = {"action": name.replace("-", "_")}
+    if full:
+        action["full"] = True
+    if return_state:
+        action["return_state"] = True
+    if name in {"apps", "open-app"}:
+        if target == "browser":
+            raise ValueError("App commands require a macOS desktop.")
+        target = "desktop"
     selector = options.get("selector")
+    ref = options.get("ref")
+    if ref is not None:
+        if selector is not None or not re.fullmatch(("c" if chrome else "[mb]") + r"[1-9][0-9]{0,8}", ref):
+            raise ValueError("Use a single control reference from the latest state, without a selector.")
+        action["ref"] = ref
     if name in _BROWSER_ONLY or selector is not None:
         if target == "desktop":
             raise ValueError("Navigation, selectors, and file transfers require the browser target.")
@@ -229,7 +285,10 @@ def parse_computer_command(command: str) -> ComputerCommand | None:
         action["selector"] = selector
 
     output = None
-    if name in {"screenshot", "observe", "screen-info"}:
+    if name == "use":
+        _expect(name, args, 1, "ID")
+        action["tab"] = _number(args[0], "tab", minimum=1)
+    elif name in {"screenshot", "observe", "screen-info", "state", "apps", "connect", "tabs", "disconnect"}:
         _expect(name, args, 0)
         if name in {"screenshot", "observe"} and observe:
             raise ValueError("This computer command already captures the screen.")
@@ -237,6 +296,17 @@ def parse_computer_command(command: str) -> ComputerCommand | None:
             output = _path(options["output"])
             if PurePosixPath(output).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
                 raise ValueError("Screenshot output must end in .png, .jpg, .jpeg, or .webp.")
+    elif name == "open-app":
+        _expect(name, args, 1, "NAME")
+        action["app"] = app_name({"app": args[0]})
+    elif name == "click" and ref is not None:
+        _expect(name, args, 0, "--ref REF")
+        action["action"] = "click_ref"
+    elif name == "fill":
+        _expect(name, args, 1, "--ref REF TEXT")
+        if not ref or len(args[0]) > 4096:
+            raise ValueError("Fill requires --ref REF and at most 4096 characters of text.")
+        action["text"] = args[0]
     elif name in _CLICKS | {"move", "drag", "download"}:
         if selector is not None:
             _expect(name, args, 0, "--selector CSS")
@@ -274,4 +344,6 @@ def parse_computer_command(command: str) -> ComputerCommand | None:
             raise ValueError("Upload requires --selector CSS.")
         _expect(name, args, 0 if "path" in options else 1, "--selector CSS PATH")
         action["path"] = _path(options["path"] if "path" in options else args[0])
+    if chrome:
+        action["action"] = "chrome_" + action["action"]
     return ComputerCommand(action=action, observe=observe, output=output, entrypoint=entrypoint)

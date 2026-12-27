@@ -22,7 +22,7 @@ from harness.core.llm import (
 )
 from harness.core.responses import ChatGPTModel
 from harness.core.multimodal import artifact_block, has_visual_result, persist_content
-from harness.execution.computer_cli import BROWSER_HELP, COMPUTER_HELP, parse_computer_command
+from harness.execution.computer_cli import BROWSER_HELP, CHROME_HELP, COMPUTER_HELP, parse_computer_command
 from harness.execution.protocol import MAX_BASH_TIMEOUT
 from harness.execution.router import (
     WorkerCallError, WorkerConnection, WorkerDisconnected, WorkerManager, WorkerUnavailable, desktop_workspace_id,
@@ -35,11 +35,16 @@ from harness.memory.recall import recall
 from harness.memory.workspace import clip, load_workspace
 from harness.memory.working import working_checkpoint
 from harness.storage.sqlite import RunStore
-from workers.common.actions import GUI_ACTIONS, SCROLL_DIRECTIONS, point_fields, scroll_deltas, text_field
+from workers.common.actions import (
+    CHROME_ACTIONS, GUI_ACTIONS, MAC_ACTIONS, SCROLL_DIRECTIONS, STATE_ACTIONS, app_name, integer_field,
+    point_fields, scroll_deltas, text_field,
+)
 
 logger = logging.getLogger(__name__)
-COMPUTER_ACTIONS = {*GUI_ACTIONS, "observe", "navigate", "press", "download", "upload", "screen_info"}
-COMPUTER_TEXT_FIELDS = {"action", "target", "direction", "url", "selector", "text", "key", "path"}
+COMPUTER_ACTIONS = {
+    *GUI_ACTIONS, *STATE_ACTIONS, *MAC_ACTIONS, *CHROME_ACTIONS, "observe", "navigate", "press", "download", "upload", "screen_info",
+}
+COMPUTER_TEXT_FIELDS = {"action", "target", "direction", "url", "selector", "text", "key", "path", "app", "ref"}
 COMPUTER_INTEGER_FIELDS = {"x", "y", "end_x", "end_y", "amount", "dx", "dy"}
 GUI_TOOLS = {"browser_use", "computer_use"}
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
@@ -236,7 +241,8 @@ class Agent:
                 events = self.store.events(run_id, include_deltas=False)
             if len(turns) >= self.settings.max_steps:
                 raise ModelError("Maximum number of model steps reached.")
-            checkpoint = await working_checkpoint(run, events, self.settings.context_chars, llm, self.store)
+            checkpoint = await working_checkpoint(run, events, self.settings.context_chars, llm, self.store,
+                                                  previous=previous)
             compaction = latest_compaction(events)
             if compaction_requested(events) or (compaction is None and previous_size > self.settings.context_chars):
                 reason = "requested" if compaction_requested(events) else "budget"
@@ -604,7 +610,7 @@ class Agent:
             self.store.event(run_id, "tool_call", event)
             try:
                 if event.get("help"):
-                    help_text = BROWSER_HELP if event["help"] == "browser" else COMPUTER_HELP
+                    help_text = {"browser": BROWSER_HELP, "chrome": CHROME_HELP}.get(event["help"], COMPUTER_HELP)
                     result = {"exit_code": 0, "stdout": help_text, "stderr": ""}
                 elif tool == "bash":
                     if (args.get("daemon") or "wait_seconds" in args) and self.task_service is not None:
@@ -696,10 +702,12 @@ class Agent:
             result = await self.workers.computer_cli(worker_id, run_id, event["call_id"], action,
                                                      observe=observe, output=output, timeout=event["timeout"])
         else:
-            if observe or output is not None or action["action"] == "screen_info":
+            if observe or output is not None or action.get("return_state") or action["action"] == "screen_info":
                 raise WorkerCallError("This command option requires a Worker with the updated Computer CLI.")
             result = await self.workers.computer(worker_id, run_id, event["call_id"], action)
         output_fields = {key: value for key, value in result.items() if key not in {"image", "content", "error"}}
+        if "state_diff" in output_fields:
+            output_fields.pop("state", None)
         return {"exit_code": int(bool(result.get("error"))), "stdout": json.dumps(output_fields, ensure_ascii=False),
                 "stderr": result.get("error", ""), **result}
 
@@ -739,6 +747,12 @@ class Agent:
         if not isinstance(args.get("action"), str) or args["action"] not in COMPUTER_ACTIONS:
             raise ValueError("Unknown computer action.")
         for key, value in args.items():
+            if key == "return_state" and type(value) is bool:
+                continue
+            if key == "full" and type(value) is bool and args["action"] in {"state", "chrome_state"}:
+                continue
+            if key == "tab" and args["action"] == "chrome_use" and integer_field(args, "tab") > 0:
+                continue
             if key in COMPUTER_TEXT_FIELDS and type(value) is str:
                 continue
             if key in COMPUTER_INTEGER_FIELDS and type(value) is int:
@@ -749,7 +763,19 @@ class Agent:
         if "direction" in args and args["direction"] not in SCROLL_DIRECTIONS:
             raise ValueError("Scroll direction must be up, down, left, or right.")
         action = args["action"]
-        if action == "navigate":
+        if action in CHROME_ACTIONS:
+            if args.get("target") != "desktop" or {"url", "path", "selector"} & args.keys():
+                raise ValueError("Shared Chrome requires a desktop and a selected tab.")
+            action = action.removeprefix("chrome_")
+            if action == "use" and "tab" not in args:
+                raise ValueError("Choose a shared tab ID.")
+        if action == "open_app":
+            app_name(args)
+        elif action in {"click_ref", "fill"}:
+            text_field(args, "ref", limit=10)
+            if action == "fill":
+                text_field(args, "text", allow_empty=True, limit=4096)
+        elif action == "navigate":
             url = urlsplit(args.get("url", ""))
             if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
                 raise ValueError("Navigate requires an HTTP or HTTPS URL without embedded credentials.")
@@ -784,12 +810,16 @@ class Agent:
             raise ValueError(f"Computer operations are unavailable on target {target}.")
         if target == "desktop" and args["action"] in {"click", "double_click", "right_click"}:
             point_fields(args)
+        actions = targets.get(target) if isinstance(targets, dict) else capabilities.get("actions")
+        state_action = "chrome_state" if args["action"] in CHROME_ACTIONS else "state"
+        if args.get("return_state") and (not isinstance(actions, list) or state_action not in actions
+                                        or capabilities.get("computer_cli") is not True):
+            raise ValueError("This Worker cannot return --state. No action taken. Use --observe instead.")
         if not isinstance(targets, dict):
             if target != native_target:
                 raise ValueError(f"This worker does not support computer target: {target}.")
             return args
 
-        actions = targets.get(target)
         if not isinstance(actions, list):
             raise ValueError(f"This worker does not support computer target: {target}.")
         supported_action = "screenshot" if args["action"] == "screen_info" else args["action"]

@@ -1,4 +1,10 @@
 GUI_ACTIONS = ("screenshot", "click", "double_click", "right_click", "move", "drag", "type", "key", "scroll")
+STATE_ACTIONS = ("state", "click_ref", "fill")
+MAC_ACTIONS = ("apps", "open_app")
+CHROME_SESSION_ACTIONS = ("connect", "tabs", "use", "disconnect")
+CHROME_ACTIONS = tuple("chrome_" + name for name in (
+    *CHROME_SESSION_ACTIONS, *GUI_ACTIONS, *STATE_ACTIONS, "observe", "screen_info",
+))
 SCROLL_DIRECTIONS = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
 
 
@@ -6,6 +12,13 @@ def text_field(action: dict, name: str, *, allow_empty: bool = False, limit: int
     value = action.get(name)
     if not isinstance(value, str) or (not allow_empty and not value.strip()) or len(value) > limit:
         raise ValueError(f"{name} must be a string of at most {limit} characters")
+    return value
+
+
+def app_name(action: dict) -> str:
+    value = text_field(action, "app", limit=160)
+    if value.startswith("-") or any(c in "/:\\" or ord(c) < 32 for c in value):
+        raise ValueError("Use an installed application name or bundle identifier, without arguments or paths")
     return value
 
 

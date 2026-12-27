@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import ctypes
+import importlib.util
 import io
 import os
 import subprocess
@@ -13,12 +14,14 @@ from pathlib import Path
 from harness.config import runtime_home
 from harness.core.approval_shell import is_safe_bash
 from harness.execution.protocol import MAX_IMAGE_BYTES
-from workers.common.actions import GUI_ACTIONS, point_fields, scroll_deltas, text_field
+from workers.common.actions import CHROME_ACTIONS, GUI_ACTIONS, MAC_ACTIONS, STATE_ACTIONS, point_fields, scroll_deltas, text_field
 from workers.common.artifacts import add_artifact_content, artifact_requests, stage_upload
 from workers.common.computer_cli import run_computer_cli
 from workers.common.config import env_flag
 from workers.common.filesystem import session_workspace
 from workers.common.shell import host_bash_path, run_shell, windows_bash_arguments, windows_environment
+from workers.common.ui_state import Controls
+from workers.desktop import chrome, macos
 
 
 ACTIONS = (*GUI_ACTIONS, "observe", "press")
@@ -40,6 +43,8 @@ class Run:
     path: Path
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: bool = False
+    controls: Controls = field(default_factory=lambda: Controls("m"))
+    shared_chrome: chrome.SharedChrome = field(default_factory=chrome.SharedChrome)
 
 
 class WorkerBackend:
@@ -53,13 +58,20 @@ class WorkerBackend:
         self._runs: dict[str, Run] = {}
         self._gui = None
         self._gui_lock = threading.Lock()
+        self._actions = ACTIONS
+        if chrome.supported():
+            self._actions += CHROME_ACTIONS
+        if sys.platform == "darwin":
+            self._actions += MAC_ACTIONS
+            if importlib.util.find_spec("ApplicationServices") is not None:
+                self._actions += STATE_ACTIONS
 
     @property
     def environment(self) -> str:
         return {"darwin": "macos-desktop", "win32": "windows-desktop"}.get(sys.platform, "unsupported-desktop")
 
     def capabilities(self) -> dict:
-        actions = list(ACTIONS) if self.desktop_enabled else []
+        actions = list(self._actions) if self.desktop_enabled else []
         return {
             "environment": self.environment, "desktop": True, "bash": self.bash_enabled,
             "operating_system": {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "unknown"),
@@ -244,6 +256,11 @@ class WorkerBackend:
             gui = self._get_gui()
             try:
                 gui.failSafeCheck()
+                target = run.controls.consume(action)
+                if name in MAC_ACTIONS:
+                    return macos.application(action)
+                if name in STATE_ACTIONS:
+                    return macos.accessibility(run.controls, action, target)
                 if name == "screen_info":
                     width, height = gui.size()
                     return {"target": "desktop", "width": width, "height": height}
@@ -257,13 +274,21 @@ class WorkerBackend:
                     self._drag(gui, action)
                 elif name == "type":
                     value = text_field(action, "text", allow_empty=True, limit=4096)
-                    if any(not (32 <= ord(char) < 127 or char in "\n\t") for char in value):
-                        raise ValueError("Desktop typing supports ASCII text, newlines, and tabs")
-                    for start in range(0, len(value), 64):
+
+                    def check():
+                        gui.failSafeCheck()
                         self.check_available()
                         if run.closed:
                             raise ValueError("Run is closed")
-                        gui.write(value[start:start + 64])
+
+                    if sys.platform == "darwin":
+                        macos.type_text(value, check)
+                    else:
+                        if any(not (32 <= ord(char) < 127 or char in "\n\t") for char in value):
+                            raise ValueError("Windows desktop typing supports ASCII text, newlines, and tabs")
+                        for start in range(0, len(value), 64):
+                            check()
+                            gui.write(value[start:start + 64])
                 elif name == "scroll":
                     self._scroll(gui, action)
                 elif name in {"key", "press"}:
@@ -277,10 +302,29 @@ class WorkerBackend:
         if action.get("target", "desktop") != "desktop":
             raise ValueError("This worker only accepts desktop computer actions")
         name = text_field(action, "action", limit=40)
-        if name not in ACTIONS and name != "screen_info":
+        if name not in self._actions and name != "screen_info":
             raise ValueError(f"Unsupported desktop action: {name}")
+        if name in CHROME_ACTIONS:
+            if run.closed:
+                raise ValueError("Run is closed")
+            if name != "chrome_disconnect":
+                self.check_available()
+            try:
+                return await run.shared_chrome.execute(action)
+            except asyncio.CancelledError:
+                await run.shared_chrome.disconnect()
+                raise
+        # The asyncio loop does not process Cocoa's pending NSWorkspace
+        # notifications. Pump them on the main thread, never in the AX thread.
+        if name in MAC_ACTIONS or name in STATE_ACTIONS:
+            macos.refresh_workspace()
         task = asyncio.create_task(asyncio.to_thread(self._computer, run, name, action))
         try:
+            if name == "open_app":
+                while not task.done():
+                    await asyncio.wait({task}, timeout=0.05)
+                    if not task.done():
+                        macos.refresh_workspace()
             return await asyncio.shield(task)
         except asyncio.CancelledError:
             run.closed = True
@@ -359,6 +403,7 @@ class WorkerBackend:
             return
         run.closed = True
         async with run.lock:
+            await run.shared_chrome.disconnect()
             self._runs.pop(run_id, None)
 
     async def close(self) -> None:

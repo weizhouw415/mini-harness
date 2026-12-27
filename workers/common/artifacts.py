@@ -67,13 +67,13 @@ def _cli_script(enabled: dict[str, bool]) -> str:
         help_cases.append("""        register) printf '%s\\n' 'Usage: harness register FILE ...' 'Make selected workspace files downloadable.' ;;
 """)
     if enabled.get("computer_use"):
-        commands.extend(("browser", "computer"))
-        help_cases.append('        browser|computer) command -p cat -- "${MINI_HARNESS_ARTIFACT_REQUESTS%/*}/$1-help.txt" ;;\n')
+        commands.extend(("browser", "computer", "chrome"))
+        help_cases.append('        browser|computer|chrome) command -p cat -- "${MINI_HARNESS_ARTIFACT_REQUESTS%/*}/$1-help.txt" ;;\n')
     usage = ' | '.join('harness ' + name + ' ...' for name in commands)
     artifact_commands = '|'.join(name for name in ('view', 'register') if enabled.get(name))
     dispatch = f'    {artifact_commands}) ;;\n' if artifact_commands else ''
     if enabled.get("computer_use"):
-        dispatch += "    browser|computer) printf '%s\\n' 'Submit this command as its own tool command for GUI approval.' >&2; exit 2 ;;\n"
+        dispatch += "    browser|computer|chrome) printf '%s\\n' 'Submit this command as its own tool command for GUI approval.' >&2; exit 2 ;;\n"
     return ("#!/bin/bash\n"
             'if [[ "${1-}" == --help || "${2-}" == --help ]]; then\n'
             '    case "${1-}" in\n' + ''.join(help_cases)
@@ -288,7 +288,7 @@ def _relative_path(root: str, cwd: str, path: str) -> tuple[str, ...]:
 
 @contextmanager
 def artifact_requests(workspace: Path, cli_capabilities: dict[str, bool] | None = None):
-    from harness.execution.computer_cli import BROWSER_HELP, COMPUTER_HELP
+    from harness.execution.computer_cli import BROWSER_HELP, CHROME_HELP, COMPUTER_HELP
 
     enabled = DEFAULT_CLI_CAPABILITIES if cli_capabilities is None else cli_capabilities
     with TemporaryDirectory(prefix=CLI_PREFIX, dir=workspace) as directory:
@@ -299,6 +299,7 @@ def artifact_requests(workspace: Path, cli_capabilities: dict[str, bool] | None 
         if enabled.get("computer_use"):
             (channel / "computer-help.txt").write_text(COMPUTER_HELP.rstrip() + "\n", encoding="utf-8", newline="\n")
             (channel / "browser-help.txt").write_text(BROWSER_HELP.rstrip() + "\n", encoding="utf-8", newline="\n")
+            (channel / "chrome-help.txt").write_text(CHROME_HELP.rstrip() + "\n", encoding="utf-8", newline="\n")
         (channel / "requests").touch(mode=0o600)
         setup = (
             f'export PATH="$PWD/{channel.name}:$PATH"\n'

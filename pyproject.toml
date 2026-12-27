@@ -16,8 +16,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cloud = ["playwright==1.62.0"]
-desktop = ["PyAutoGUI>=0.9.54,<1", "playwright==1.62.0"]
+cloud = ["playwright==1.66.1"]
+desktop = [
+    "PyAutoGUI>=0.9.54,<1", "playwright==1.66.1",
+    "pyobjc-framework-ApplicationServices>=10; sys_platform == 'darwin'",
+]
 feishu = []
 test = ["pytest>=8,<10", "pytest-asyncio>=0.25,<2"]
 

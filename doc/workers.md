@@ -14,7 +14,7 @@
 | `MINI_DESKTOP_BASH_KIND` | Windows 上选择 `git-bash` 或 `wsl` |
 | `MINI_DESKTOP_BASH_PATH` | 可选的 Bash 或 WSL 可执行文件路径 |
 
-macOS 需为操作当前桌面的进程授予屏幕录制和辅助功能权限。Windows Worker 应从已登录、未锁屏的桌面启动。当前桌面的控制使用主屏幕坐标，键入支持 ASCII。桌面文件选择对话框可以通过坐标和键盘操作。浏览器选择器及自动下载上传适用于云端浏览器。
+macOS 需为操作当前桌面的进程授予屏幕录制和辅助功能权限。Windows Worker 应从已登录、未锁屏的桌面启动。桌面坐标以主屏幕为准。macOS 支持中文和其他 Unicode 文本，键入时不改写系统剪贴板。Windows 桌面键入支持 ASCII。浏览器选择器及自动下载上传适用于内置浏览器。
 
 macOS 截图需要在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中授权启动 Worker 的应用，例如终端。授权后，从同一个应用重新启动 Mini Harness 或独立桌面 Worker。
 
@@ -61,5 +61,57 @@ harness computer scroll down 500
 ```
 
 `--observe` 会在动作后返回截图。`screenshot --output` 同时保存一份到对应工作区。浏览器支持元素选择器和上传下载，文件可在同一会话中用 Bash 处理，或通过 `harness view` 预览。本机桌面独立操作当前应用，拥有自己的会话目录。固定到一个 Worker 的 API 调用继续在该工作区内执行。
+
+### 按控件操作
+
+macOS、内置 Chromium 和共享的 Chrome 网页支持 `state`。macOS 通过辅助功能读取前台窗口，浏览器读取当前页面的可访问性树。更新旧版桌面 Worker 时，重新安装 `.[desktop]` 并重启 Worker。Windows 原生桌面仍可使用截图和坐标。
+
+以下是 Agent 通过 Bash 工具提交的独立命令。编号只作示例，每次按最新返回的控件列表选择。
+
+| 目的 | 命令示例 |
+| --- | --- |
+| 查看运行中的 Mac 应用和 bundle ID | `harness computer apps` |
+| 打开应用并查看前台窗口和控件 | `harness computer open-app '飞书' --state` |
+| 同时读取控件和截图 | `harness computer state --observe` |
+| 重新获取完整控件树 | `harness computer state --full` |
+| 替换指定输入框内容并核对 | `harness computer fill --ref m3 '项目汇报' --state` |
+| 点击控件并查看画面 | `harness computer click --ref m7 --observe` |
+| 打开网页并读取控件 | `harness browser navigate https://example.com --state` |
+| 点击网页控件并读取新状态 | `harness browser click --ref b2 --state` |
+
+- `--state` 在执行动作后返回文字，`--observe` 返回截图。截图直接随工具结果提供，轨迹中的预览路径无法用作 Bash 文件路径。按工具路由时，桌面的 `--output` 文件也保存在单独的桌面工作区。
+- `m` 指向 Mac 前台窗口，`b` 指向内置网页，`c` 指向共享 Chrome 标签页。每次输入后需重新观察，推荐附加 `--state`。同一界面中未变的控件会沿用编号，删除、替换或禁用的控件会失效。网页上的同名按钮可以分别编号。界面未暴露控件、上下文不明确或画面被截断时，用截图定位，内置网页也可用选择器。
+- `fill` 替换字段内容，`value_matches` 表示写入后回读是否一致。`type` 则向当前焦点发送文本。先核实焦点，避免在输入法候选栏或其他窗口内键入。键入、选择文件和最后发送分开执行。
+- `unchanged` 比较两次可见的控件树，未变化时先检查焦点和弹窗。若返回 `observation_error`，前面的操作可能已经成功，只补看状态或截图。界面文字和截图会进入工具轨迹，避免在无关窗口采集。
+
+### 控件树增量更新
+
+每次观察都会重新读取当前窗口或页面。首帧提供带缩进的 `state` 和版本号 `state_id`。后续 CLI 输出和模型上下文可用 `state_base` 指定基准版本，`state_diff` 按统一差异格式给出行号范围、删除行（`-`）和新增行（`+`）。空字符串表示没有变化。轨迹中仍保留当次快照，便于从上下文压缩中恢复。
+
+窗口或文档切换、缺少基准、增量比快照更大或连续 6 次增量后自动返回完整快照。任意一次 `state --full` 都可重新建立基准。快照最多 12,000 字符，Mac 还限制为 800 个节点和约 1.5 秒的遍历时间。达到上限时标注 `state_partial` 并停止沿用该基准。网页控件树省略输入框的值，使用 `value_matches` 验证填写结果。
+
+### 操作已经打开的 Chrome 标签页
+
+当用户明确要求使用已有 Chrome 页面时，桌面 Worker 可通过 [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) 连接。用户在对应 Chrome 个人资料中安装扩展，并在每次连接时亲自选择允许共享的网页。默认使用 `Default`，其他个人资料可在启动桌面 Worker 前设置环境变量 `MINI_CHROME_PROFILE="Profile 1"`。无需开放调试端口。详见 [Playwright 连接参数](https://playwright.dev/python/docs/api/class-browsertype#browser-type-connect-over-cdp)。
+
+下列命令由 Agent 在同一轮任务内逐条调用。连接后等待用户在 Chrome 确认，最长 90 秒。多个共享页必须显式选页。示例中的页号和控件编号以实际返回为准。
+
+```sh
+harness chrome connect
+harness chrome tabs
+harness chrome use 2 --state
+harness chrome fill --ref c1 '项目汇报' --state
+harness chrome state --full
+harness chrome disconnect
+```
+
+仅接入连接时选择的 HTTP(S) 页面。新弹窗不会自动加入，所选页关闭后不会自动转到其他页面。`harness chrome` 仅操作选定网页，支持网页截图、键鼠、控件和滚动。断开连接或任务结束时保留用户的标签页。私有浏览、文件上传下载和选择器操作继续使用 `harness browser`。连接需要启用桌面 Worker 的界面操作权限，并由用户在 Chrome 里授权共享。
+
+### 通过 Mac 文件选择框发送已有文件
+
+1. 在 Bash 工作区确认目标文件的完整路径、大小和来源。桌面和 Bash 可能在不同机器上，先确认桌面可访问该文件。
+2. 用 `open-app` 打开目标应用，核实收件人，打开文件选择框。
+3. 在选择框内执行 `harness computer key Command+Shift+g --state`。确认“前往文件夹”输入框出现，再用 `fill --ref` 写入完整路径。控件不可用时，核对焦点后用 `type` 和 `--observe`。
+4. 核实候选文件再按回车。选择文件后检查待发送窗口里的收件人、文件名和大小。用户已授权时，单独执行发送操作，最后查看聊天中的文件消息。只看到确认弹窗还不能判定发送成功。
 
 自动审批会放行 Worker 支持的界面操作。桌面 Bash 与 GUI 由 Worker 分别授权，启用桌面 Bash 后，Shell 命令以当前操作系统账号执行。

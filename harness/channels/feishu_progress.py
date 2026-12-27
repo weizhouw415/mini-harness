@@ -25,6 +25,7 @@ _CALL_STATUS = {
     "unknown": ("?", "结果未知"),
 }
 _COMPUTER_ACTIONS = {
+    "state": "查看界面控件", "apps": "查看运行中的应用", "open_app": "打开应用", "click_ref": "点击控件",
     "observe": "查看界面", "screenshot": "截取屏幕", "screen_info": "获取屏幕信息",
     "navigate": "打开网页", "click": "点击", "double_click": "双击", "right_click": "右击",
     "type": "输入文本", "scroll": "滚动", "press": "按键", "key": "按键",
@@ -78,7 +79,7 @@ def _computer_detail(args: dict) -> str:
 def _call_detail(call: dict) -> str:
     args = call["arguments"]
     gui = call["tool"] in {"browser_use", "computer_use"}
-    if gui and args.get("action") == "type":
+    if gui and args.get("action") in {"type", "fill", "chrome_type", "chrome_fill"}:
         return "输入文本"
     command = call.get("command") or args.get("command")
     if isinstance(command, str) and (preview := _one_line(command)):
