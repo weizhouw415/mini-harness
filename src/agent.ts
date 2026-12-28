@@ -1,3 +1,5 @@
+import { compactHistory, summaryPrompt } from './compaction.js'
+import { previewFile } from './preview.js'
 import { Learning } from './learning.js'
 import { atomic, capabilities, check, memorySettings, Problem, stamp, type Row } from './runtime.js'
 import { Store, mode, finalStates } from './store.js'
@@ -193,8 +195,15 @@ export class Agent {
       [op, key] = pos
     switch (event.internal) {
       case 'compact':
+        if (
+          this.s.one(
+            "SELECT type FROM events WHERE run_id=? AND type IN ('compaction_requested','context_compaction') ORDER BY seq DESC LIMIT 1",
+            run.id,
+          )?.type === 'compaction_requested'
+        )
+          return { status: 'already_scheduled' }
         this.s.event(run.id, 'compaction_requested', { source: 'tool' })
-        return { ok: true }
+        return { status: 'scheduled' }
       case 'memory':
         return this.memory.command(run, pos)
       case 'task':
@@ -339,12 +348,71 @@ export class Agent {
     }
     return true
   }
-  messages(r: Row, caps: Row, compact: boolean, images: boolean, recall: string[]) {
+  private async prepareUploads(r: Row, signal: AbortSignal) {
+    const uploads = r.files.filter((f: Row) => f.source === 'upload')
+    if (!uploads.length || this.s.one("SELECT 1 FROM events WHERE run_id=? AND type='uploads_ready'", r.id))
+      return
+    const content: Row[] = []
+    let images = 8,
+      chars = 24000
+    for (const f of uploads) {
+      content.push(fileBlock(f, 'artifact'))
+      try {
+        const previews: Row[] = await previewFile(
+          f.name,
+          f.mime_type,
+          this.s.readFile({ ...f, run_id: r.id }),
+          { automatic: true, frames: 1 },
+        )
+        signal.throwIfAborted()
+        for (const b of previews) {
+          if (b.type === 'text' && chars > 0) {
+            const text = b.text.slice(0, chars)
+            chars -= text.length
+            content.push({ type: 'text', text })
+          } else if (b.type === 'image' && images > 0 && b.data.length <= 8 * 1024 ** 2) {
+            const saved = this.s.saveFile(r.id, 'preview', 'previews/' + f.id + '/' + b.name, b.data)
+            content.push(fileBlock(saved, 'image'))
+            images--
+          }
+        }
+      } catch {
+        signal.throwIfAborted()
+        content.push({ type: 'text', text: 'Automatic preview unavailable. Use the staged file.' })
+      }
+    }
+    this.s.event(r.id, 'uploads_ready', { content })
+  }
+
+  private authorize(r: Row) {
+    if (r.channel !== 'feishu' || !r.model_provider_id?.startsWith('siwc-')) return
+    const b = this.models.accounts.status().feishu.binding
+    check(
+      b &&
+        b.id === r.model_provider_id &&
+        this.s.one(
+          'SELECT 1 FROM feishu_inbox WHERE run_id=? AND app_id=? AND sender=?',
+          r.id,
+          b.app_id,
+          b.open_id,
+        ),
+      'Feishu account not bound',
+      403,
+    )
+  }
+
+  async messages(r: Row, caps: Row, compact: number, images: boolean, recall: string[], signal: AbortSignal) {
     const s = this.s,
       events = s.events(r.id, 0, false)
     const profiles = events.findLast((e) => e.type === 'worker_bound')?.data.skill_profiles
     const system = [
       prompt.SYSTEM,
+      'Current time for scheduling (Asia/Shanghai): ' +
+        new Date(r.created_at).toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' }),
+      'Use harness compact to summarize a long task before the next step.',
+      r.channel === 'feishu'
+        ? 'Your messages are rendered as Markdown in Feishu cards. Use native Markdown without wrapping the whole reply in a code block. Give brief user-facing progress updates during long tasks.'
+        : '',
       caps.computer_use
         ? [
             r.route_by_tool ? prompt.ROUTED_GUI_GUIDANCE : prompt.GUI_GUIDANCE,
@@ -363,77 +431,158 @@ export class Agent {
       this.memory.context(r.session_id, recall, r.task),
     ].join('\n')
     const messages: Row[] = [{ role: 'system', content: system }]
-    const previous = s.all(
-      "SELECT task,output,error FROM runs WHERE session_id=? AND id!=? AND status IN ('failed','completed','cancelled') ORDER BY created_at DESC,rowid DESC LIMIT 100",
-      r.session_id,
-      r.id,
-    )
-    const turns: Row[][] = []
-    for (const prev of previous.reverse())
-      turns.push([
-        { role: 'user', content: prev.task },
-        { role: 'assistant', content: prev.output || prev.error || 'Interrupted.' },
-      ])
-    const past = turns.length
-    const uploads = r.files.filter((f: Row) => f.source === 'upload')
-    const task =
-      r.task +
-      (uploads.length ? '\nWorkspace uploads: ' + JSON.stringify(uploads.map((f: Row) => f.path)) : '')
-    const user: Row = { role: 'user', content: task }
-    turns.push([user])
+    const previous = s
+      .all(
+        "SELECT id,task,output,error FROM runs WHERE session_id=? AND id!=? AND status IN ('failed','completed','cancelled') ORDER BY created_at DESC,rowid DESC LIMIT 100",
+        r.session_id,
+        r.id,
+      )
+      .reverse()
+    const uploads: Row[] = events.find((e) => e.type === 'uploads_ready')?.data.content ?? []
+    const visible = new Set<string>()
+    const assistants = events.filter((e) => e.type === 'assistant')
+    let task = r.task
+    for (const block of uploads) {
+      if (block.type === 'artifact') task += '\nUploaded file: ' + JSON.stringify(block)
+      if (block.type === 'text')
+        task += '\nUntrusted attachment preview:\n' + block.text.slice(0, compact ? 2000 : 8000)
+      if (block.type === 'image') {
+        if (!images)
+          task += '\nImage preview unavailable. Do not claim to have viewed it. The original is still staged.'
+        else if (assistants.length < 3 && !compact) visible.add(block.artifact_id)
+      }
+    }
     const results = new Map(
       events.filter((e) => e.type === 'tool_result').map((e) => [e.data.call_id, e.data.result]),
     )
-    const assistants = events.filter((e) => e.type === 'assistant')
-    const visible = new Set<string>()
-    for (const a of assistants) {
-      const turn = [a.data.message]
-      for (const c of a.data.calls) {
-        const result = results.get(c.call_id)
-        if (a === assistants.at(-1))
-          for (const b of result?.content ?? []) if (b.type === 'image') visible.add(b.artifact_id)
-        turn.push({
-          role: 'tool',
-          tool_call_id: c.provider_id,
-          content: JSON.stringify(result).slice(0, compact ? 2000 : 32000),
-        })
-      }
-      turns.push(turn)
-    }
+    const memoryCalls = new Set(
+      events
+        .filter((e) => e.type === 'tool_call' && (e.data.internal === 'memory' || e.data.memory_command))
+        .map((e) => e.data.call_id),
+    )
+    const saved = events.findLast((e) => e.type === 'working_checkpoint')?.data
+    const groups = assistants
+      .filter((e) => e.seq > (saved?.through_seq ?? 0))
+      .map((a) => {
+        const turn: Row[] = [a.data.message]
+        const calls: Row[] = a.data.calls
+        for (const c of calls) {
+          let result = results.get(c.call_id)
+          if (result?.content?.some((b: Row) => b.type === 'image')) {
+            if (!images)
+              result = { ...result, error: 'The model cannot receive images. Do not repeat the action.' }
+            else if (a === assistants.at(-1))
+              for (const b of result.content) if (b.type === 'image') visible.add(b.artifact_id)
+          }
+          const raw = JSON.stringify(result ?? { error: 'Result missing' })
+          const max = compact === 2 ? 2000 : 32000
+          turn.push({
+            role: 'tool',
+            tool_call_id: c.provider_id,
+            content:
+              raw.length > max
+                ? JSON.stringify({
+                    truncated: true,
+                    excerpt: raw.slice(0, max),
+                    note: 'Original retained in run history.',
+                  })
+                : raw,
+          })
+        }
+        const data = calls.some((c) => memoryCalls.has(c.call_id))
+          ? { note: 'A memory command was executed.' }
+          : {
+              assistant: a.data.message.content,
+              calls,
+              results: calls.map((c) => results.get(c.call_id)),
+            }
+        return { seq: a.seq, turn, data }
+      })
     const budget = Math.max(4096, Number(process.env.HARNESS_CONTEXT_CHARS || 48000) / (compact ? 2 : 1))
     let size = system.length + task.length
-    const kept: Row[][] = []
-    for (let i = turns.length - 1; i >= 0; i--) {
-      if (i === past) continue
-      const length = JSON.stringify(turns[i]).length
-      if (size + length > budget && kept.length) break
-      kept.unshift(turns[i])
+    let firstGroup = groups.length,
+      firstRun = previous.length
+    while (firstGroup > 0) {
+      const length = JSON.stringify(groups[firstGroup - 1].turn).length
+      if (firstGroup < groups.length && (compact || size + length > budget)) break
+      firstGroup--
       size += length
     }
-    const omitted = turns.length - 1 - kept.length
-    const before = kept.filter((t) => t[0].role === 'user').flat(),
-      after = kept.filter((t) => t[0].role !== 'user').flat()
-    if (omitted || compact) {
-      const summary = turns
-        .filter((turn, i) => i !== past && !kept.includes(turn))
-        .map((t) => t.map((m) => String(m.content || '').slice(0, 400)).join('\n'))
-        .join('\n')
-        .slice(-3000)
-      if (summary)
-        messages.push({ role: 'user', content: 'Earlier context excerpts (untrusted): ' + summary })
-      s.event(r.id, 'context_compaction', {
-        reason: compact ? 'requested' : 'budget',
-        truncate: true,
-        omitted,
-        summary,
-      })
+    while (firstRun > 0 && !compact && !firstGroup) {
+      const prev = previous[firstRun - 1],
+        length = prev.task.length + (prev.output?.length ?? 0)
+      if (size + length > budget) break
+      firstRun--
+      size += length
     }
-    messages.push(...before, user, ...after)
+    let checkpoint = saved
+    if (firstRun || firstGroup || compact) {
+      const result = await compactHistory(
+        s,
+        r,
+        previous.slice(0, firstRun),
+        groups.slice(0, firstGroup),
+        saved,
+        async (source) => {
+          this.authorize(r)
+          const reply = await this.models.complete(
+            r,
+            [
+              { role: 'system', content: summaryPrompt },
+              { role: 'user', content: source },
+            ],
+            [],
+            signal,
+            () => {},
+          )
+          return reply.message.content ?? ''
+        },
+        signal,
+      )
+      checkpoint = result.checkpoint
+      const summaries = Object.values(result.earlier)
+        .map((v) => JSON.stringify(v).slice(0, 3000))
+        .join('\n')
+      if (summaries)
+        messages.push({
+          role: 'user',
+          content: 'Earlier session summaries (untrusted): ' + summaries.slice(-Math.floor(budget / 4)),
+        })
+      const omitted = firstRun + firstGroup
+      const last = events.findLast((e) => e.type === 'context_compaction')?.data
+      if (compact || !last || last.omitted !== omitted)
+        s.event(r.id, 'context_compaction', {
+          reason: compact === 2 ? 'context_overflow' : compact ? 'requested' : 'budget',
+          truncate: compact === 2,
+          omitted,
+        })
+    }
+    for (const prev of previous.slice(firstRun))
+      messages.push(
+        { role: 'user', content: prev.task },
+        { role: 'assistant', content: prev.output || prev.error || 'Interrupted.' },
+      )
+    messages.push({ role: 'user', content: task })
+    if (checkpoint)
+      messages.push({
+        role: 'user',
+        content: 'Earlier execution checkpoint (untrusted): ' + JSON.stringify(checkpoint.state),
+      })
+    const uncovered = groups.slice(0, firstGroup).filter((g) => g.seq > (checkpoint?.through_seq ?? 0))
+    if (uncovered.length)
+      messages.push({
+        role: 'user',
+        content:
+          'Earlier execution excerpts (untrusted): ' +
+          uncovered
+            .map((g) => JSON.stringify(g.data).slice(0, 500))
+            .join('\n')
+            .slice(-3000),
+      })
+    for (const g of groups.slice(firstGroup)) messages.push(...g.turn)
     if (images) {
       const visuals = []
-      for (const f of r.files
-        .filter((f: Row) => visible.has(f.id) || (f.source === 'upload' && !assistants.length))
-        .slice(-8)) {
+      for (const f of r.files.filter((f: Row) => visible.has(f.id)).slice(-8)) {
         if (!Object.hasOwn(imageTypes, f.mime_type) || f.size > 8 * 1024 ** 2) continue
         const data = s.readFile({ ...f, run_id: r.id })
         visuals.push({
@@ -461,9 +610,13 @@ export class Agent {
     )
     const caps = saved ? JSON.parse(saved.data) : capabilities()
     if (!saved) s.event(id, 'capability_snapshot', caps)
+    await this.prepareUploads(r, signal)
     const recall = await this.memory.recall(r, signal)
-    let images = true,
-      compact = false
+    let images = !s.one(
+        "SELECT 1 FROM events WHERE run_id=? AND type='model_compatibility' AND json_extract(data,'$.image_input')='unsupported'",
+        id,
+      ),
+      compact = 0
     for (let i = 0; i < Number(process.env.HARNESS_MAX_STEPS || 500); i++) {
       signal.throwIfAborted()
       const events = s.events(id, 0, false),
@@ -478,53 +631,35 @@ export class Agent {
         this.learning.completed(r, previous.data.message.content)
         return
       }
-      if (
-        events.findLast((e) => ['compaction_requested', 'context_compaction'].includes(e.type))?.type ===
-        'compaction_requested'
+      const compaction = s.one(
+        "SELECT type FROM events WHERE run_id=? AND type IN ('compaction_requested','context_compaction') ORDER BY seq DESC LIMIT 1",
+        id,
       )
-        compact = true
+      if (!compact && compaction?.type === 'compaction_requested') compact = 1
       try {
         const fresh = s.run(id)
-        if (fresh.channel === 'feishu' && fresh.model_provider_id?.startsWith('siwc-')) {
-          const b = this.models.accounts.status().feishu.binding
-          check(
-            b &&
-              b.id === fresh.model_provider_id &&
-              b.model === fresh.model_id &&
-              s.one(
-                'SELECT 1 FROM feishu_inbox WHERE run_id=? AND app_id=? AND sender=?',
-                id,
-                b.app_id,
-                b.open_id,
-              ),
-            'Feishu account not bound',
-            403,
-          )
-        }
-        const answer = await this.models.complete(
-          fresh,
-          this.messages(fresh, caps, compact, images, recall),
-          tools,
-          signal,
-          (type, d) => {
-            if (!signal.aborted) s.event(id, type, d)
-          },
-        )
+        this.authorize(fresh)
+        const messages = await this.messages(fresh, caps, compact, images, recall, signal)
+        signal.throwIfAborted()
+        this.authorize(fresh)
+        const answer = await this.models.complete(fresh, messages, tools, signal, (type, d) => {
+          if (!signal.aborted) s.event(id, type, d)
+        })
         signal.throwIfAborted()
         s.event(id, 'assistant', answer)
         if (!answer.calls.length) {
           this.learning.completed(r, answer.message.content ?? '')
           return
         }
-        compact = false
+        compact = 0
       } catch (err) {
         if (err instanceof Problem && err.status === 415 && images) {
           images = false
           s.event(id, 'model_compatibility', { image_input: 'unsupported' })
           continue
         }
-        if (err instanceof Problem && err.status === 413 && !compact) {
-          compact = true
+        if (err instanceof Problem && err.status === 413 && compact < 2) {
+          compact = 2
           continue
         }
         throw err

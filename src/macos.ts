@@ -19,6 +19,7 @@ const mainDisplay = cg.func('uint32_t CGMainDisplayID()')
 const width = cg.func('size_t CGDisplayPixelsWide(uint32_t)')
 const height = cg.func('size_t CGDisplayPixelsHigh(uint32_t)')
 const access = cg.func('bool CGPreflightPostEventAccess()')
+const canCapture = cg.func('bool CGPreflightScreenCaptureAccess()')
 export function dimensions() {
   const display = mainDisplay()
   return { width: Number(width(display)), height: Number(height(display)) }
@@ -59,4 +60,10 @@ export function nativeAction(a: Row) {
     send(wheel(null, 0, 2, -a.dy, 'int32_t', -a.dx))
   } else throw new Error('Invalid native action')
   return { ok: true }
+}
+
+// Read-only checks in the actual desktop worker's launch context. Neither API
+// requests permission, captures pixels, or sends keyboard/mouse events.
+export function desktopPermissions() {
+  return { post_events: access(), screen_capture: canCapture() }
 }

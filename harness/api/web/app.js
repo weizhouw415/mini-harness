@@ -134,8 +134,11 @@ async function api(path, options) {
   return (await request(path, options)).json();
 }
 
-function connection(count) {
+function connection(count, missing = []) {
   const node = $("connection");
+  $("desktop-permissions").hidden = !missing.length;
+  const notice = missing.join("和");
+  if ($("missing-permissions").textContent !== notice) $("missing-permissions").textContent = notice;
   node.classList.toggle("online", count > 0);
   const label = count === null ? "未连接" : count + " 个 Worker 在线";
   if (node.textContent.trim() !== label) {
@@ -355,7 +358,12 @@ function showHistory() {
 }
 
 function showWorkers(workers) {
-  connection(workers.filter((worker) => worker.connected).length);
+  const online = workers.filter((worker) => worker.connected);
+  const permissions = online.map((worker) => worker.capabilities?.permissions);
+  const missing = [];
+  if (permissions.some((p) => p?.post_events === false)) missing.push("「辅助功能」");
+  if (permissions.some((p) => p?.screen_capture === false)) missing.push("「屏幕与系统音频录制」");
+  connection(online.length, missing);
 }
 
 async function showScreenshot(container, name, id) {

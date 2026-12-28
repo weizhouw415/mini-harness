@@ -65,6 +65,10 @@ async function worker() {
   const { Worker } = await import('./backend.js'),
     { connect } = await import('./transport.js')
   const backend = new Worker(desktop)
+  if (desktop && process.platform === 'darwin') {
+    const { desktopPermissions } = await import('./macos.js')
+    backend.caps.permissions = desktopPermissions()
+  }
   try {
     await connect(
       o.url || process.env.MINI_WORKER_URL || 'ws://127.0.0.1:' + port + '/v1/workers/ws',
@@ -254,12 +258,21 @@ async function client() {
         ? result.models.map((m: Row) => (m.active ? '* ' : '  ') + m.number + '. ' + m.label).join('\n')
         : '当前模型 ' + result.current
     }
-    case 'task':
+    case 'task': {
+      check(['list', 'status', 'logs', 'kill'].includes(first), 'Unknown task command')
+      const query = new URLSearchParams()
+      if (first === 'list') {
+        if (o.session) query.set('session_id', idParam(o.session))
+        if (o.status) query.set('status', o.status)
+        if (o.limit) query.set('limit', String(o.limit))
+      } else if (first === 'logs' && o.tail) query.set('tail', String(o.tail))
       return request(
         '/v1/tasks' +
-          (first === 'list' ? '' : '/' + idParam(second) + (first === 'status' ? '' : '/' + idParam(first))),
+          (first === 'list' ? '' : '/' + idParam(second) + (first === 'status' ? '' : '/' + idParam(first))) +
+          (query.size ? '?' + query : ''),
         first === 'kill' ? 'POST' : 'GET',
       )
+    }
     case 'schedule': {
       const { url, port, json, ...fields } = o
       const path =

@@ -39,6 +39,10 @@
     </nav>
     <footer class="sidebar-footer">
       <span id="connection"><i></i> 未连接</span>
+      <details id="desktop-permissions" hidden>
+        <summary>桌面权限不足</summary>
+        <p>请在桌面 Worker 所在 Mac 的「系统设置 → 隐私与安全性」中，为运行服务的 Node 开启<span id="missing-permissions"></span>，然后重启服务。</p>
+      </details>
       <div class="preferences">
         <button id="settings" type="button">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><path d="M9 4v4m6 2v4m-6 2v4"/></svg>

@@ -10,12 +10,12 @@ import { launch } from './browser.js'
 import { check, type Row } from './runtime.js'
 const exec = promisify(execFile)
 const text = (s: string) => ({ type: 'text', text: s.slice(0, 8000) })
-const image = (name: string, data: Buffer) => ({
-  type: 'image',
-  name: name + '.png',
-  mime_type: 'image/png',
-  data,
-})
+function image(name: string, data: Buffer) {
+  const chars = Array.from(name)
+  // Preserve the page/frame suffix on long, multibyte filenames.
+  if (chars.length > 55) chars.splice(42, chars.length - 54, '…')
+  return { type: 'image', name: chars.join('') + '.png', mime_type: 'image/png', data }
+}
 const maxPixels = 40_000_000
 function pages(spec?: string) {
   const result = new Set<number>()
@@ -102,6 +102,80 @@ function office(data: Buffer, ext: string, o: Row) {
   }
   return lines.join('\n')
 }
+// PDFKit runs in a child process with the same timeout and isolated working
+// directory as Poppler. The script is fixed, filenames are passed as arguments.
+const pdfKit = `
+ObjC.import('Cocoa')
+ObjC.import('PDFKit')
+function run(argv) {
+  const pdf = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0]))
+  const size = Number(argv[2])
+  for (const n of JSON.parse(argv[1])) {
+    if (n > pdf.pageCount) continue
+    const page = pdf.pageAtIndex(n - 1)
+    const thumb = page.thumbnailOfSizeForBox($.NSMakeSize(size, size), 0)
+    const bitmap = $.NSBitmapImageRep.imageRepWithData(thumb.TIFFRepresentation)
+    const bytes = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}))
+    bytes.writeToFileAtomically(argv[3] + '/page-' + n + '.png', true)
+  }
+}
+`
+
+// Use a new, offline page with only the supplied file. Never navigate to the
+// file or interpret its contents as HTML.
+async function browserFrames(path: string, name: string, o: Row) {
+  const browser = await launch()
+  const timeout = setTimeout(() => void browser.close().catch(() => {}), 15000)
+  try {
+    const page = await browser.newPage({ serviceWorkers: 'block', offline: true })
+    await page.setContent('<input type="file">')
+    await page.locator('input').setInputFiles(path)
+    const times: number[] = []
+    for (let i = 0; i < o.frames; i++) {
+      const time = o.start + i / o.fps
+      if (time >= o.end) break
+      times.push(time)
+    }
+    const frames = await page.evaluate(async (points) => {
+      const file = document.querySelector('input')!.files![0]
+      const video = document.createElement('video')
+      video.muted = true
+      video.preload = 'auto'
+      function wait(event: string) {
+        return new Promise<void>((resolve, reject) => {
+          video.addEventListener(event, () => resolve(), { once: true })
+          video.onerror = () => reject(new Error('Unsupported video'))
+        })
+      }
+      const source = new Blob([await file.arrayBuffer()], { type: file.type })
+      const ready = wait('loadeddata')
+      video.src = URL.createObjectURL(source)
+      await ready
+      const canvas = document.createElement('canvas')
+      const scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight))
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale))
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+      const frames = []
+      for (const point of points) {
+        if (point >= video.duration) break
+        // A recording can have no duration metadata until the first seek.
+        const seek = wait('seeked')
+        video.currentTime = point
+        await seek
+        if (Math.abs(video.currentTime - point) > 0.01) break
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+        frames.push(canvas.toDataURL().split(',')[1])
+      }
+      return frames
+    }, times)
+    check(frames.length, 'Video frames unavailable')
+    return frames.map((raw, i) => image(name + '-frame-' + (i + 1), Buffer.from(raw, 'base64')))
+  } finally {
+    clearTimeout(timeout)
+    await browser.close()
+  }
+}
 async function converted(name: string, ext: string, data: Buffer, o: Row): Promise<Row[]> {
   const dir = mkdtempSync(join(tmpdir(), 'harness-preview-'))
   const env = Object.fromEntries(
@@ -140,7 +214,8 @@ async function converted(name: string, ext: string, data: Buffer, o: Row): Promi
     }
     if (['.pdf', '.docx', '.pptx'].includes(ext)) {
       const images = []
-      for (const n of pages(o.pages)) {
+      const selected = pages(o.pages)
+      for (const n of selected) {
         try {
           const result = await exec(
             'pdftoppm',
@@ -159,7 +234,32 @@ async function converted(name: string, ext: string, data: Buffer, o: Row): Promi
           )
           check(result.stdout.length, 'Page unavailable')
           images.push(image(name + '-' + n, result.stdout))
-        } catch (err) {
+        } catch (err: any) {
+          if (process.platform === 'darwin' && err.code === 'ENOENT') {
+            await exec(
+              '/usr/bin/osascript',
+              [
+                '-l',
+                'JavaScript',
+                '-e',
+                pdfKit,
+                '--',
+                join(dir, 'input.pdf'),
+                JSON.stringify(selected),
+                o.overview ? '640' : '1350',
+                dir,
+              ],
+              options,
+            )
+            const files = readdirSync(dir)
+            for (const page of selected) {
+              const filename = 'page-' + page + '.png'
+              if (files.includes(filename))
+                images.push(image(name + '-' + page, readFileSync(join(dir, filename))))
+            }
+            check(images.length, 'Page unavailable')
+            break
+          }
           if (ext !== '.pdf') return [text(office(data, ext, o))]
           throw err
         }
@@ -170,28 +270,33 @@ async function converted(name: string, ext: string, data: Buffer, o: Row): Promi
       end = Number(o.end ?? start + 10),
       fps = Number(o.fps ?? 0.5)
     check(start >= 0 && end > start && end <= 86400 && fps > 0 && fps <= 60, 'Invalid video range')
-    await exec(
-      'ffmpeg',
-      [
-        '-nostdin',
-        '-v',
-        'error',
-        '-protocol_whitelist',
-        'file,pipe',
-        '-ss',
-        String(start),
-        '-t',
-        String(end - start),
-        '-i',
-        input,
-        '-vf',
-        'fps=' + fps + ',scale=720:-2',
-        '-frames:v',
-        String(o.frames || 3),
-        'frame-%02d.png',
-      ],
-      options,
-    )
+    try {
+      await exec(
+        'ffmpeg',
+        [
+          '-nostdin',
+          '-v',
+          'error',
+          '-protocol_whitelist',
+          'file,pipe',
+          '-ss',
+          String(start),
+          '-t',
+          String(end - start),
+          '-i',
+          input,
+          '-vf',
+          'fps=' + fps + ',scale=720:-2',
+          '-frames:v',
+          String(o.frames || 3),
+          'frame-%02d.png',
+        ],
+        options,
+      )
+    } catch (err: any) {
+      if (err.code !== 'ENOENT') throw err
+      return await browserFrames(input, name, { start, end, fps, frames: Number(o.frames || 3) })
+    }
     return readdirSync(dir)
       .filter((n) => /^frame-\d+\.png$/.test(n))
       .sort()
@@ -206,7 +311,8 @@ export async function previewFile(path: string, mime: string, data: Buffer, o: R
     frames = Number(o.frames ?? 1)
   check(Number.isInteger(frames) && frames >= 1 && frames <= 8, 'Choose one to eight frames')
   if (mime.startsWith('image/') || ['.tif', '.tiff', '.avif', '.heic'].includes(ext)) {
-    const limit = o.overview || o.detail === 'low' ? 640 : o.detail === 'high' ? 2048 : 1280
+    const limit =
+      o.overview || o.detail === 'low' ? 640 : o.detail === 'high' ? 2048 : o.automatic ? 1536 : 1280
     const opts = { limitInputPixels: maxPixels }
     const meta = await sharp(data, opts).metadata()
     const result = []
@@ -233,7 +339,8 @@ export async function previewFile(path: string, mime: string, data: Buffer, o: R
     }
     return result
   }
-  if (mime === 'text/html') {
+  if (o.automatic && ['.docx', '.pptx'].includes(ext)) return [text(office(data, ext, o))]
+  if (mime === 'text/html' && !o.automatic) {
     const browser = await launch().catch(() => null)
     if (browser)
       try {

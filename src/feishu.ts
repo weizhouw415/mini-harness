@@ -1,7 +1,8 @@
 import type { LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk'
 import { z } from 'zod'
 import { atomic, check, readJSON, settings, stamp, uid, type Row } from './runtime.js'
-import { finalStates } from './store.js'
+import { Delivery, apiCode } from './feishu-delivery.js'
+import { approvalCode, states } from './feishu-cards.js'
 import type { Agent } from './agent.js'
 const configFile = settings('feishu.json')
 const config = z.object({
@@ -16,8 +17,7 @@ export class Feishu {
   state = 'disabled'
   registration?: Row
   registrationAbort?: AbortController
-  notified = new Set<string>()
-  sending = false
+  private pending = new Map<string, Promise<void>>()
   constructor(public agent: Agent) {}
   status() {
     const { enabled, app_id, app_secret, allowed_open_ids } = this.cfg
@@ -39,7 +39,14 @@ export class Feishu {
       !cfg.enabled || (cfg.app_secret && cfg.app_id && cfg.allowed_open_ids.length),
       '缺少应用配置或允许名单。',
     )
+    const accounts = this.agent.models.accounts
+    const binding = accounts.status().feishu.binding
     atomic(configFile, JSON.stringify(cfg))
+    if (
+      binding &&
+      (!cfg.enabled || cfg.app_id !== binding.app_id || !cfg.allowed_open_ids.includes(binding.open_id))
+    )
+      accounts.bind(binding.id)
     this.cfg = cfg
     await this.connect()
     return this.status()
@@ -48,6 +55,7 @@ export class Feishu {
     this.registrationAbort?.abort()
     const old = this.channel
     this.channel = undefined
+    await Promise.allSettled(this.pending.values())
     await old?.disconnect().catch(() => {})
   }
   async connect() {
@@ -72,7 +80,9 @@ export class Feishu {
         if (ch !== this.channel || msg.chatType !== 'p2p' || !current.allowed_open_ids.includes(msg.senderId))
           return
         try {
-          await this.receive(ch, msg)
+          // The SDK serializes messages within a chat. Release its handler as
+          // soon as the inbox write commits so a slow upload can't block /stop.
+          await this.receive(ch, msg, false)
         } catch {
           await ch.send(msg.senderId, { text: '任务未能提交，请检查当前会话、附件和配置。' }).catch(() => {})
         }
@@ -83,9 +93,11 @@ export class Feishu {
           ch === this.channel &&
           current.allowed_open_ids.includes(evt.operator.openId) &&
           v &&
-          typeof v.approved === 'boolean'
+          typeof v.approved === 'boolean' &&
+          (!v.scope || v.scope === 'once') &&
+          typeof v.call_id === 'string'
         )
-          await this.approve(evt.operator.openId, v.call_id, v.approved).catch(() => {})
+          await this.approve(evt.operator.openId, v.call_id, v.approved, v.run_id).catch(() => {})
       },
       reconnecting: () => {
         if (this.channel === ch) this.state = 'connecting'
@@ -167,198 +179,362 @@ export class Feishu {
     })
     return state
   }
-  async approve(sender: string, call_id: string, approved: boolean) {
-    const r = this.agent.s.one(
-      `SELECT r.id FROM runs r LEFT JOIN feishu_inbox f ON f.run_id=r.id LEFT JOIN schedule_feishu_deliveries d ON d.run_id=r.id
-    WHERE r.status='awaiting_approval' AND json_extract(r.approval,'$.call_id')=? AND (f.sender=? AND f.app_id=? OR d.recipient=? AND d.app_id=?)`,
-      call_id,
+  async approve(sender: string, code: string, approved: boolean, runId?: string) {
+    const rows = this.agent.s.all(
+      `SELECT r.id,json_extract(r.approval,'$.call_id') AS call_id FROM runs r
+       LEFT JOIN feishu_inbox f ON f.run_id=r.id LEFT JOIN schedule_feishu_deliveries d ON d.run_id=r.id
+       WHERE r.status='awaiting_approval' AND (f.sender=? AND f.app_id=? OR d.recipient=? AND d.app_id=?)`,
       sender,
       this.cfg.app_id,
       sender,
       this.cfg.app_id,
     )
-    check(r, 'Invalid approval', 409)
-    await this.agent.change(r.id, 'approve', { call_id, approved })
+    const matches = rows.filter(
+      (r) =>
+        (!runId || r.id === runId) &&
+        (code === r.call_id || code.toLowerCase() === approvalCode(r.id, r.call_id)),
+    )
+    check(matches.length === 1, 'Invalid approval', 409)
+    const { id, call_id } = matches[0]
+    await this.agent.change(id, 'approve', { call_id, approved })
   }
-  async receive(ch: LarkChannel, msg: NormalizedMessage) {
-    const { s, models } = this.agent,
-      app = this.cfg.app_id,
-      sender = msg.senderId,
-      task = msg.content.trim()
-    if (s.one('SELECT 1 FROM feishu_inbox WHERE app_id=? AND message_id=?', app, msg.messageId)) return
-    const reply = (text: string) => ch.send(sender, { text }, { replyTo: msg.messageId })
-    let sid = s.one(
-      'SELECT session_id FROM feishu_active_sessions WHERE app_id=? AND sender=?',
+
+  private session(sender: string, fresh = false) {
+    const { s } = this.agent,
+      app = this.cfg.app_id
+    const session = s.one(
+      'SELECT s.* FROM feishu_active_sessions f JOIN sessions s ON s.id=f.session_id WHERE app_id=? AND sender=?',
       app,
       sender,
-    )?.session_id
-    const active = s.one(
-      "SELECT id,status FROM runs WHERE session_id=? AND status NOT IN ('completed','failed','cancelled')",
-      sid ?? null,
     )
-    if (!sid || (task === '/new' && !active)) {
-      sid = s.session('feishu')
-      s.exec('INSERT OR REPLACE INTO feishu_active_sessions VALUES(?,?,?)', app, sender, sid)
-    }
-    if (task === '/new') return reply(active ? '请先结束当前任务。' : '已开始新会话。')
-    if (task === '/stop' || task === '/cancel') {
-      if (active) await this.agent.change(active.id, 'cancel')
-      return reply(active ? '已停止任务。' : '没有正在运行的任务。')
-    }
-    if (/^\/(approve|deny) /.test(task))
-      return this.approve(sender, task.split(/\s+/)[1], task.startsWith('/approve '))
-    if (task === '/status') return reply(active?.status || '空闲')
-    if (task === '/help') return reply('/new /model list /model default /status /stop /approve /deny')
-    if (/^\/model(?: |$)/.test(task)) {
-      const b = models.local ? models.accounts.status().feishu.binding : null
-      const allowed = b && b.app_id === app && b.open_id === sender
-      const list = models
-        .catalog(!!allowed)
-        .filter((m) => m.source === 'api' || (allowed && m.id === b.id && m.model === b.model))
-      const selector = task.slice(6).trim()
-      if (selector === 'list')
-        return reply(list.map((v, i) => i + 1 + '. ' + v.label).join('\n') || '没有可用模型。')
-      if (!selector)
-        return reply(
-          s.one('SELECT model_id FROM sessions WHERE id=?', sid)?.model_id ||
-            models.current?.model ||
-            '未配置',
-        )
-      check(!active, 'Busy')
-      const targets = list.filter((m, i) =>
-        [
-          String(i + 1),
-          m.model,
-          m.name,
-          m.name + '/' + m.model,
-          ...(m.source === 'chatgpt' ? ['chatgpt', 'ChatGPT/' + m.model] : []),
-        ].includes(selector),
-      )
-      check(selector === 'default' || targets.length === 1, 'Invalid model')
-      const v = selector === 'default' ? null : targets[0]
-      s.exec('UPDATE sessions SET provider_id=?,model_id=? WHERE id=?', v?.id ?? null, v?.model ?? null, sid)
-      return reply('已切换至 ' + (v?.label || '默认 API'))
-    }
-    if (active) return reply('当前任务尚未结束，可用 /stop 取消。')
-    const upload_ids: string[] = []
-    check(msg.resources.length <= 8, 'Too many attachments')
-    for (const f of msg.resources) {
-      const buf = await ch.downloadResource(f.fileKey, f.type === 'image' ? 'image' : 'file')
-      upload_ids.push(
-        s.saveFile(null, 'upload', f.fileName || uid() + (f.type === 'image' ? '.png' : '.bin'), buf).id,
-      )
-    }
-    check(this.channel === ch, 'Connection changed')
-    const r = s.transaction(() => {
-      const run = s.create(
-        { task, upload_ids, session_id: sid, approval_mode: 'auto', worker_target: 'browser' },
-        'feishu',
-      )
-      s.exec(
-        'INSERT INTO feishu_inbox(run_id,app_id,message_id,sender,task) VALUES(?,?,?,?,?)',
-        run.id,
-        app,
-        msg.messageId,
-        sender,
-        task,
-      )
-      return run
-    })
-    this.agent.queue(r.id)
+    if (!fresh && session) return session
+    const id = s.session('feishu')
+    s.exec('INSERT OR REPLACE INTO feishu_active_sessions VALUES(?,?,?)', app, sender, id)
+    return { id }
   }
+
+  private async command(sender: string, name: string, arg: string) {
+    const { s, models } = this.agent,
+      app = this.cfg.app_id
+    const active = s.one(
+      `SELECT i.run_id,r.status FROM feishu_inbox i LEFT JOIN runs r ON r.id=i.run_id
+      WHERE i.app_id=? AND i.sender=? AND i.finished=0 AND i.command_reply IS NULL
+      AND (r.status IS NULL OR r.status NOT IN ('completed','failed','cancelled')) ORDER BY i.rowid LIMIT 1`,
+      app,
+      sender,
+    )
+    if (['approve', 'deny'].includes(name)) {
+      if (!arg) return '用法：/' + name + ' <审批码>'
+      try {
+        await this.approve(sender, arg, name === 'approve')
+        return name === 'approve' ? '已同意执行。' : '已拒绝执行。'
+      } catch {
+        return '此审批已处理或已失效。'
+      }
+    }
+    if (name === 'approval' || name === 'approve-session') return '飞书使用自动审批，高风险操作需要逐次确认。'
+    if (arg && name !== 'model') return '用法：/' + name
+    if (name === 'new') {
+      this.session(sender, true)
+      return active
+        ? '已开启新会话。上一个任务还在跑，发 /stop 可以取消。'
+        : '已开启新会话。之前的对话可在网页查看。'
+    }
+    if (name === 'stop' || name === 'cancel') {
+      if (!active) return '当前没有可取消的任务。'
+      if (active.status) await this.agent.change(active.run_id, 'cancel')
+      else this.finish(active.run_id)
+      return '已取消当前任务。'
+    }
+    if (name === 'help' || name === 'commands')
+      return '/new 开启新会话\n/model 查看当前模型\n/model list 查看可用模型\n/model <编号或名称> 切换模型\n/model chatgpt 使用本人套餐\n/model default 恢复默认模型\n/status 查看状态\n/stop 取消任务\n/approve <审批码> 或 /deny <审批码> 处理单次审批'
+    if (name !== 'model' && name !== 'status') return '未知指令。发送 /help 查看可用指令。'
+    const session = this.session(sender)
+    const binding = models.local ? models.accounts.status().feishu.binding : null
+    const allowed = binding && binding.app_id === app && binding.open_id === sender
+    const list = models
+      .catalog(!!allowed)
+      .filter((m) => m.source === 'api' || (allowed && m.id === binding.id))
+    const current = list.find(
+      (m) =>
+        m.id === (session.provider_id ?? models.active) &&
+        m.model === (session.model_id ?? models.current?.model),
+    )
+    const label = '当前模型：' + (current?.label ?? '不可用，请检查配置')
+    if (name === 'status') {
+      const state = active
+        ? (active.status ?? 'queued')
+        : s.one('SELECT status FROM runs WHERE session_id=? ORDER BY rowid DESC LIMIT 1', session.id)?.status
+      return '任务状态：' + (states[state] ?? '暂无任务') + '\n' + label
+    }
+    const selector = arg.toLowerCase()
+    if (!selector) return label + '\n发送 /model list 查看可用模型。'
+    if (selector === 'list') return [label, ...list.map((m, i) => i + 1 + '. ' + m.label)].join('\n')
+    if (active) return '还有任务未结束。处理完后再切换模型。'
+    if (!allowed && /^chatgpt(?:\/|$)/.test(selector))
+      return '请先在本机设置里将 ChatGPT 套餐绑定到本人飞书。'
+    const matches = list.filter((m, i) =>
+      selector === 'chatgpt'
+        ? m.source === 'chatgpt' && m.model === binding?.model
+        : [
+            String(i + 1),
+            m.model,
+            m.name,
+            m.name + '/' + m.model,
+            ...(m.source === 'chatgpt' ? ['ChatGPT/' + m.model] : []),
+          ].some((v) => v.toLowerCase() === selector),
+    )
+    if (selector !== 'default' && matches.length !== 1)
+      return '模型不存在或有多个匹配项，请发送 /model list 查看选项。'
+    const v = selector === 'default' ? null : matches[0]
+    if (v?.limited) return 'ChatGPT 套餐已达限额，请检查用量。'
+    s.exec(
+      'UPDATE sessions SET provider_id=?,model_id=? WHERE id=?',
+      v?.id ?? null,
+      v?.model ?? null,
+      session.id,
+    )
+    return '已切换至 ' + (v?.label || '默认模型 ' + (models.current?.model ?? '未配置'))
+  }
+
+  async receive(ch: LarkChannel, msg: NormalizedMessage, waitForDelivery = true) {
+    const { s } = this.agent,
+      app = this.cfg.app_id,
+      sender = msg.senderId
+    if (ch !== this.channel || msg.chatType !== 'p2p' || !this.cfg.allowed_open_ids.includes(sender)) return
+    if (s.one('SELECT 1 FROM feishu_inbox WHERE app_id=? AND message_id=?', app, msg.messageId)) return
+    const task = ['image', 'file', 'audio', 'media'].includes(msg.rawContentType) ? '' : msg.content.trim()
+    const resources = [...new Map(msg.resources.map((f) => [f.fileKey, f])).values()]
+    const slash =
+      !resources.length &&
+      (!msg.rawContentType || msg.rawContentType === 'text') &&
+      /^\/([a-z][\w-]*)(?:\s+([\s\S]*))?$/i.exec(task)
+    let reply: string | null = null
+    if (slash) reply = await this.command(sender, slash[1].toLowerCase(), slash[2]?.trim() ?? '')
+    else if (msg.rawContentType === 'sticker' || resources.some((f) => f.type === 'sticker'))
+      reply = '飞书暂未提供表情包下载，请以图片形式发送。'
+    else if (resources.length > 8) reply = '每条消息最多可附带 8 个文件，请拆分后重发。'
+    else if (task.length > 16000) reply = '消息超过 16,000 个字符，请拆分后重发。'
+    else if (
+      (!task && !resources.length) ||
+      (msg.rawContentType &&
+        !['text', 'post', 'image', 'file', 'audio', 'media'].includes(msg.rawContentType))
+    )
+      reply = '请以文字、图片或文件形式重新发送。'
+    if (ch !== this.channel) return
+    const id = uid()
+    s.exec(
+      `INSERT OR IGNORE INTO feishu_inbox(run_id,app_id,message_id,sender,task,attachments,command_reply,reaction_id)
+      VALUES(?,?,?,?,?,?,?,?)`,
+      id,
+      app,
+      msg.messageId,
+      sender,
+      reply ? '' : task,
+      reply ? null : JSON.stringify(resources),
+      reply,
+      reply ? '' : null,
+    )
+    if (!reply || (slash && slash[1] === 'new')) {
+      const paused = s.all(
+        "SELECT r.id FROM runs r JOIN feishu_inbox f ON f.run_id=r.id WHERE f.app_id=? AND f.sender=? AND f.finished=0 AND r.status='paused'",
+        app,
+        sender,
+      )
+      for (const r of paused) await this.agent.change(r.id, 'cancel')
+    }
+    if (waitForDelivery) await this.deliver()
+    else void this.deliver().catch(() => console.error('Feishu inbox pending, will retry'))
+  }
+
+  private async start(ch: LarkChannel, item: Row) {
+    const s = this.agent.s
+    const files: { name: string; data: Buffer }[] = []
+    let total = 0
+    const attachments: Row[] = JSON.parse(item.attachments || '[]') ?? []
+    for (const f of attachments) {
+      const kind = f.type ?? f.kind,
+        key = f.fileKey ?? f.key
+      check(/^[\w-]{1,256}$/.test(key), 'Invalid attachment')
+      const r = await ch.rawClient.im.v1.messageResource.get({
+        path: { message_id: item.message_id, file_key: key },
+        params: { type: kind === 'image' ? 'image' : 'file' },
+      })
+      const chunks: Buffer[] = []
+      let size = 0
+      for await (const chunk of r.getReadableStream()) {
+        size += chunk.length
+        total += chunk.length
+        check(size <= 20 * 1024 ** 2 && total <= 40 * 1024 ** 2, 'Attachment too large', 413)
+        chunks.push(chunk)
+      }
+      const ext =
+        kind === 'image'
+          ? r.headers?.['content-type'] === 'image/jpeg'
+            ? '.jpg'
+            : '.png'
+          : kind === 'audio'
+            ? '.opus'
+            : ['video', 'media'].includes(kind)
+              ? '.mp4'
+              : '.bin'
+      const name = f.fileName || f.name
+      files.push({
+        name: name && !/[\/\\\x00-\x1f]/.test(name) ? name : uid() + ext,
+        data: Buffer.concat(chunks),
+      })
+    }
+    if (
+      ch !== this.channel ||
+      !s.one('SELECT 1 FROM feishu_inbox WHERE run_id=? AND finished=0', item.run_id)
+    )
+      return
+    s.transaction(() => {
+      const upload_ids = files.map((f) => s.saveFile(null, 'upload', f.name, f.data).id)
+      s.create(
+        {
+          task: item.task,
+          upload_ids,
+          session_id: this.session(item.sender).id,
+          approval_mode: 'auto',
+          worker_target: 'browser',
+        },
+        'feishu',
+        undefined,
+        item.run_id,
+      )
+    })
+    this.agent.queue(item.run_id)
+  }
+
+  private finish(id: string) {
+    this.agent.s.exec("UPDATE feishu_inbox SET finished=1,task='',attachments=NULL WHERE run_id=?", id)
+  }
+
+  private async process(ch: LarkChannel, item: Row) {
+    const s = this.agent.s,
+      id = item.run_id
+    const active = () => ch === this.channel && this.cfg.allowed_open_ids.includes(item.sender)
+    const delivery = new Delivery(s, ch, item, active)
+    if (!active()) return
+    if (item.command_reply != null) {
+      await delivery.reply('command', item.command_reply)
+      this.finish(id)
+      return
+    }
+    if (s.one('SELECT finished FROM feishu_inbox WHERE run_id=?', id)?.finished) return
+    if (!s.one('SELECT 1 FROM runs WHERE id=?', id)) {
+      try {
+        await this.start(ch, item)
+      } catch (err) {
+        const message =
+          apiCode(err) === 413
+            ? '附件超过单个 20 MiB 或合计 40 MiB 限制。'
+            : '任务未能提交，请检查附件和飞书消息读取、资源权限。'
+        s.exec('UPDATE feishu_inbox SET command_reply=? WHERE run_id=?', message, id)
+        await delivery.reply('command', message)
+        this.finish(id)
+      }
+      return
+    }
+    const finished = await delivery.deliver(s.run(id))
+    if (item.scheduled) {
+      if (!finished && item.status === 'pending' && !item.attempts) return
+      s.exec(
+        'UPDATE schedule_feishu_deliveries SET status=?,attempts=0,last_error=NULL,next_retry_at=NULL,updated_at=?,delivered_at=? WHERE run_id=?',
+        finished ? 'delivered' : 'pending',
+        stamp(),
+        finished ? stamp() : null,
+        id,
+      )
+    } else if (finished) this.finish(id)
+  }
+
   async deliver() {
     const ch = this.channel
-    if (this.sending || !ch || this.state !== 'connected') return
-    this.sending = true
-    const s = this.agent.s
-    try {
-      const pending = s.all(
-        `SELECT run_id,sender,0 scheduled FROM feishu_inbox WHERE app_id=? AND finished=0
-        UNION ALL SELECT run_id,recipient,1 FROM schedule_feishu_deliveries WHERE app_id=? AND status='pending' AND (next_retry_at IS NULL OR next_retry_at<=?) LIMIT 50`,
-        this.cfg.app_id,
-        this.cfg.app_id,
-        stamp(),
-      )
-      for (const row of pending) {
-        const { sender, run_id: id } = row
-        if (
-          this.channel !== ch ||
-          !this.cfg.allowed_open_ids.includes(sender) ||
-          !s.one('SELECT 1 FROM runs WHERE id=?', id)
-        )
-          continue
-        const run = s.run(id)
-        if (run.status === 'awaiting_approval' && !this.notified.has(run.approval.call_id)) {
-          const call_id = run.approval.call_id
-          await ch.send(sender, {
-            card: {
-              elements: [
-                {
-                  tag: 'div',
-                  text: {
-                    tag: 'plain_text',
-                    content:
-                      (run.approval.command || JSON.stringify(run.approval.arguments)).slice(0, 2500) +
-                      '\n/approve ' +
-                      call_id +
-                      ' 或 /deny ' +
-                      call_id,
-                  },
-                },
-                {
-                  tag: 'action',
-                  actions: [true, false].map((approved) => ({
-                    tag: 'button',
-                    text: { tag: 'plain_text', content: approved ? '同意本次' : '拒绝' },
-                    value: { approved, call_id },
-                  })),
-                },
-              ],
-            },
-          })
-          this.notified.add(call_id)
-        }
-        if (!finalStates.includes(run.status)) continue
-        const outputs = run.files.filter((f: Row) => f.source === 'output')
-        const parts = [null, ...outputs]
-        for (const [index, f] of parts.entries()) {
-          const key = 'node-' + index
-          if (
-            row.scheduled
-              ? s.one(
-                  'SELECT 1 FROM schedule_feishu_messages WHERE run_id=? AND message_key=? AND sent_at IS NOT NULL',
-                  id,
-                  key,
-                )
-              : s.one('SELECT 1 FROM feishu_inbox WHERE run_id=? AND reply_parts>?', id, index)
-          )
-            continue
-          if (ch !== this.channel) return
-          await ch.send(
-            sender,
-            f
-              ? { file: { source: s.readFile({ ...f, run_id: id }), fileName: f.name } }
-              : { text: run.output || run.error || run.status },
-          )
-          if (row.scheduled)
-            s.exec(
-              'INSERT OR REPLACE INTO schedule_feishu_messages(run_id,message_key,sent_at) VALUES(?,?,?)',
-              id,
-              key,
-              stamp(),
-            )
-          else s.exec('UPDATE feishu_inbox SET reply_parts=? WHERE run_id=?', index + 1, id)
-        }
-        if (row.scheduled)
+    if (!ch || this.state !== 'connected') return
+    const s = this.agent.s,
+      app = this.cfg.app_id
+    const scheduled = s.all(
+      `SELECT d.*,d.recipient sender,1 scheduled,j.name FROM schedule_feishu_deliveries d
+      JOIN schedules j ON j.id=d.schedule_id JOIN runs r ON r.id=d.run_id
+      WHERE d.app_id=? AND d.status!='delivered' AND (d.next_retry_at IS NULL OR d.next_retry_at<=?)
+      AND r.status NOT IN ('running','queued')`,
+      app,
+      stamp(),
+    )
+    const pending = s.all(
+      `SELECT * FROM feishu_inbox WHERE rowid IN (SELECT min(rowid) FROM feishu_inbox
+      WHERE app_id=? AND finished=0 GROUP BY sender,command_reply IS NOT NULL) ORDER BY rowid`,
+      app,
+    )
+    const jobs: Promise<void>[] = []
+    // Acknowledge queued follow-ups independently of the current run. Users
+    // shouldn't have to wait for an upload or approval to see the reaction.
+    for (const row of s.all(
+      'SELECT run_id,message_id,sender FROM feishu_inbox WHERE app_id=? AND finished=0 AND reaction_id IS NULL AND command_reply IS NULL ORDER BY rowid',
+      app,
+    )) {
+      const key = 'add:' + row.run_id
+      if (this.pending.has(key) || !this.cfg.allowed_open_ids.includes(row.sender)) continue
+      const job = ch
+        .addReaction(row.message_id, 'Typing')
+        .catch(() => '')
+        .then((id) => {
+          s.exec('UPDATE feishu_inbox SET reaction_id=? WHERE run_id=?', id, row.run_id)
+        })
+        .finally(() => this.pending.delete(key))
+      this.pending.set(key, job)
+      jobs.push(job)
+    }
+    for (const item of [...pending, ...scheduled]) {
+      if (!this.cfg.allowed_open_ids.includes(item.sender)) {
+        if (item.scheduled && item.status !== 'blocked')
           s.exec(
-            "UPDATE schedule_feishu_deliveries SET status='delivered',delivered_at=? WHERE run_id=?",
-            stamp(),
-            id,
+            "UPDATE schedule_feishu_deliveries SET status='blocked',last_error='接收人不在飞书允许名单中。' WHERE run_id=?",
+            item.run_id,
           )
-        else s.exec('UPDATE feishu_inbox SET finished=1 WHERE run_id=?', id)
+        continue
       }
-    } finally {
-      this.sending = false
+      const id = item.run_id
+      if (this.pending.has(id)) continue
+      const job = this.process(ch, item)
+        .catch((err) => {
+          if (item.scheduled) {
+            const next = new Date(Date.now() + Math.min(3600000, 5000 * 2 ** item.attempts))
+            s.exec(
+              "UPDATE schedule_feishu_deliveries SET status='retrying',attempts=attempts+1,last_error='飞书投递失败，正在重试。',next_retry_at=?,updated_at=? WHERE run_id=?",
+              stamp(next),
+              stamp(),
+              id,
+            )
+          } else if ([230011, 230054, 230111].includes(apiCode(err))) this.finish(id)
+          else console.error('Feishu delivery failed, will retry')
+        })
+        .finally(() => this.pending.delete(id))
+      this.pending.set(id, job)
+      jobs.push(job)
+    }
+    await Promise.all(jobs)
+    if (this.channel !== ch) return
+    for (const row of s.all(
+      "SELECT run_id,message_id,reaction_id FROM feishu_inbox WHERE app_id=? AND finished=1 AND reaction_id<>'' LIMIT 100",
+      app,
+    )) {
+      const key = 'remove:' + row.run_id
+      if (this.pending.has(key)) continue
+      const job = ch
+        .removeReaction(row.message_id, row.reaction_id)
+        .then(
+          () => true,
+          (err) => [230110, 231003, 231004, 231005, 231011, 404].includes(apiCode(err)),
+        )
+        .then((ok) => {
+          if (ok) s.exec("UPDATE feishu_inbox SET reaction_id='' WHERE run_id=?", row.run_id)
+        })
+        .finally(() => this.pending.delete(key))
+      this.pending.set(key, job)
+      await job
     }
   }
 }

@@ -92,7 +92,10 @@ export class Accounts {
       feishu: {
         app_id: feishu.app_id || '',
         open_ids: feishu.enabled ? feishu.allowed_open_ids : [],
-        binding: b.id ? { app_id: b.app_id, open_id: b.open_id, id: b.id, model: b.model } : null,
+        binding:
+          b.id && feishu.enabled && feishu.app_id === b.app_id && feishu.allowed_open_ids?.includes(b.open_id)
+            ? { app_id: b.app_id, open_id: b.open_id, id: b.id, model: b.model }
+            : null,
       },
     }
   }

@@ -116,6 +116,18 @@ export class Desktop {
       check(this.targets[a.ref], 'Stale control')
       a.identity = this.targets[a.ref]
     }
+    // CGEventPost can silently drop input when the hosting process has no
+    // permission. Report this before the worker marks a pointer action as done.
+    if (
+      process.platform === 'darwin' &&
+      ['click', 'double_click', 'right_click', 'move', 'drag', 'scroll', 'type'].includes(a.action)
+    ) {
+      const { desktopPermissions } = await import('./macos.js')
+      check(
+        desktopPermissions().post_events,
+        '请在 macOS 隐私与安全性中为桌面 Worker 开启辅助功能，重启服务后重试。',
+      )
+    }
     let result: Row
     try {
       const opts = { timeout: 20000, maxBuffer: 12 * 1024 ** 2 }

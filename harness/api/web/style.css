@@ -206,6 +206,9 @@ button:disabled { opacity: .56; cursor: default; }
 }
 
 #connection.online i { box-shadow: 0 0 0 3px #3b947420; }
+#desktop-permissions { padding: 0 10px; }
+#desktop-permissions summary { cursor: pointer; color: var(--warning); }
+#desktop-permissions p { margin: 6px 0 0; line-height: 1.65; }
 
 #settings {
   display: flex;

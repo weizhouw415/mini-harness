@@ -86,13 +86,31 @@ export class Jobs {
     public queue: (id: string) => void,
   ) {}
   history(id: string, limit = 50) {
-    return this.s.all(
-      `SELECT e.*,r.status AS run_status,r.output,r.error,d.status AS delivery_status,d.last_error AS delivery_error,d.delivered_at
+    const rows = this.s.all(
+      `SELECT e.*,r.status AS run_status,r.output,r.error,d.status AS delivery_status,d.last_error AS delivery_error,d.delivered_at,
+      d.app_id AS delivery_app,d.recipient AS delivery_to
     FROM schedule_executions e LEFT JOIN runs r ON e.run_id=r.id LEFT JOIN schedule_feishu_deliveries d ON d.run_id=e.run_id
-    WHERE e.schedule_id=? ORDER BY e.triggered_at DESC LIMIT ?`,
+    WHERE e.schedule_id=? ORDER BY e.triggered_at DESC,e.rowid DESC LIMIT ?`,
       id,
       Math.max(1, Math.min(limit, 200)),
     )
+    let cfg: Row | undefined
+    for (const row of rows) {
+      if (row.delivery_status && row.delivery_status !== 'delivered') {
+        cfg ??= readJSON<Row>(settings('feishu.json'), {})
+        const reason = !cfg.enabled
+          ? '飞书接入已停用，重新启用后会继续发送。'
+          : cfg.app_id !== row.delivery_app
+            ? '当前飞书应用已更换，原应用的投递仍在等待。'
+            : !cfg.allowed_open_ids?.includes(row.delivery_to)
+              ? '接收人不在当前飞书允许名单中。'
+              : ''
+        if (reason) Object.assign(row, { delivery_status: 'blocked', delivery_error: reason })
+      }
+      delete row.delivery_app
+      delete row.delivery_to
+    }
+    return rows
   }
   owner(run?: Row): [string, string] | undefined {
     if (!run) return
@@ -143,20 +161,32 @@ export class Jobs {
       'Invalid max_runs',
     )
     const [type, owner] = this.owner(run) ?? [old?.owner_type ?? 'web', old?.owner_id ?? 'web']
-    const channel = v.delivery_channel ?? (type === 'feishu' || v.delivery_recipient ? 'feishu' : 'web')
+    const channel =
+      f.delivery_channel ??
+      (f.delivery_recipient ? 'feishu' : (old?.delivery_channel ?? (type === 'feishu' ? 'feishu' : 'web')))
     check(['feishu', 'web'].includes(channel), 'Invalid delivery')
+    check(channel !== 'web' || !f.delivery_recipient, 'Feishu recipient requires Feishu delivery')
     let recipient = null,
       app = null
-    if (channel === 'feishu') {
+    if (old && !('delivery_channel' in f || 'delivery_recipient' in f)) {
+      app = old.delivery_app_id
+      recipient = old.delivery_recipient
+    } else if (channel === 'feishu') {
       const cfg = readJSON<Row>(settings('feishu.json'), {})
-      const pair = type === 'feishu' ? JSON.parse(owner) : null
+      const pair = type === 'feishu' && (run || !old) ? JSON.parse(owner) : null
+      check(
+        !pair || !f.delivery_recipient || pair[1] === f.delivery_recipient,
+        'Can only deliver to the originating Feishu chat',
+        403,
+      )
       app = pair?.[0] ?? cfg.app_id
       recipient =
         pair?.[1] ??
-        v.delivery_recipient ??
+        f.delivery_recipient ??
+        (old?.delivery_app_id === app ? old?.delivery_recipient : null) ??
         (cfg.allowed_open_ids?.length === 1 ? cfg.allowed_open_ids[0] : null)
       check(
-        cfg.enabled && cfg.app_id === app && cfg.allowed_open_ids?.includes(recipient),
+        app && cfg.app_id === app && cfg.allowed_open_ids?.includes(recipient),
         'Feishu recipient not authorized',
         403,
       )

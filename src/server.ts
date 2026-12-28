@@ -500,10 +500,10 @@ export async function serve(
   const timer = setInterval(() => {
     if (pool.list().some((w) => w.connected)) jobs.tick()
     agent.learning.tick()
+    void feishu.deliver().catch(() => {
+      console.error('Feishu delivery failed')
+    })
     if (++tick % 3 === 0) {
-      void feishu.deliver().catch(() => {
-        console.error('Feishu delivery failed')
-      })
       poll ??= jobs
         .poll()
         .catch(() => {

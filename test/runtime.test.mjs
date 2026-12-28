@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { launch } from '../dist/browser.js'
+import { previewFile } from '../dist/preview.js'
 import { schema } from '../dist/schema.js'
 import { preview } from '../dist/jobs.js'
 import { approval, dispatch } from '../dist/commands.js'
@@ -88,6 +89,10 @@ async function mock(t) {
   const requests = []
   const replies = []
   const server = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.end(JSON.stringify({ data: [{ id: 'mock' }, { id: 'mock' }, { id: 'other' }] }))
+      return
+    }
     if (req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end('<title>Fixture</title><button id="save">Save</button><input aria-label="Name">')
@@ -98,6 +103,7 @@ async function mock(t) {
     const body = JSON.parse(data)
     requests.push({ body, sid: req.headers['x-harness-session-id'] })
     const response = replies.shift() ?? '测试完成'
+    if (typeof response === 'function') return response(res, body)
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     const push = (delta, finish_reason = null) =>
       res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] }) + '\r\n\r\n')
@@ -129,6 +135,48 @@ async function mock(t) {
   })
   return { requests, replies, url, env: { HARNESS_MODEL: 'mock', HARNESS_LLM_BASE_URL: url + '/v1' } }
 }
+test('provider discovery, forced SSE during a connection test and non-streaming Chat Completions API', async (t) => {
+  const model = await mock(t),
+    { req } = await boot(t, temporary(t), model.env)
+  const cfg = { base_url: model.env.HARNESS_LLM_BASE_URL, model: 'mock' }
+  assert.deepEqual((await req('/ui/providers/models', 'POST', cfg, 'ui')).models, ['mock', 'other'])
+  assert.equal((await req('/ui/providers/test', 'POST', cfg, 'ui')).ok, true)
+  assert.equal(model.requests[0].body.stream, false)
+  const body = { model: 'mock', messages: [{ role: 'user', content: '你好呀' }] }
+  await req('/v1/chat/completions', 'POST', body, 'ui', 401)
+  const answer = await req('/v1/chat/completions', 'POST', body)
+  assert.equal(answer.choices[0].message.content, '测试完成')
+  assert.equal((await req('/v1/runs/' + answer.run_id)).session_id, answer.session_id)
+})
+test('skill review on correction publishes a skill for the next worker run and backs up changes', async (t) => {
+  const model = await mock(t),
+    home = temporary(t),
+    { req, awaitRun } = await boot(t, home, model.env)
+  const first = await req('/v1/runs', 'POST', { task: 'make a chart' })
+  await awaitRun(first.id)
+  const file = join(home, 'data', 'skills', 'plot-chart', 'SKILL.md')
+  const source = '---\nname: plot-chart\ndescription: Plot a chart\n---\nSteps and verification.\n'
+  for (const action of ['create', 'update']) {
+    const content = source + action
+    model.replies.push('changed', JSON.stringify({ action, name: 'plot-chart', content }))
+    const next = await req('/v1/runs', 'POST', { session_id: first.session_id, task: '不对，改成柱状图' })
+    await awaitRun(next.id)
+    const review = await wait(async () => {
+      const result = await req('/v1/runs/' + next.id + '/skill-review')
+      return ['failed', 'skipped', 'completed'].includes(result.status) && result
+    })
+    assert.equal(review.action, action, JSON.stringify(review))
+    assert.equal(readFileSync(file, 'utf8'), content)
+    if (action === 'update') {
+      const trace = await req('/v1/runs/' + next.id + '/events')
+      assert(
+        trace.find((e) => e.type === 'worker_bound').data.skill_profiles.some((p) => p.name === 'plot-chart'),
+      )
+      const backups = join(home, 'data', 'skill-backups')
+      assert.equal(readFileSync(join(backups, readdirSync(backups)[0]), 'utf8'), source + 'create')
+    }
+  }
+})
 test('legacy schema backup, token reuse, model isolation and local-only access', async (t) => {
   const home = temporary(t),
     data = join(home, 'data')
@@ -324,7 +372,23 @@ test(
     page.on('response', (r) => {
       if (r.status() >= 400) errors.push(r.url() + ' ' + r.status())
     })
+    const mockWorker = async (route) => {
+      const workers = await req('/v1/workers')
+      workers.push({
+        connected: true,
+        worker_id: 'desktop',
+        capabilities: { permissions: { post_events: false, screen_capture: false } },
+      })
+      await route.fulfill({ json: workers })
+    }
+    await page.route('**/v1/workers', mockWorker)
     await page.goto(origin)
+    await page.getByText('桌面权限不足').click({ timeout: 5000 })
+    assert.match(await page.locator('#missing-permissions').innerText(), /辅助功能.*屏幕与系统音频录制/)
+    await page.unroute('**/v1/workers', mockWorker)
+    await page.reload()
+    await page.getByText('3 个 Worker 在线').waitFor({ timeout: 5000 })
+    assert(await page.locator('#desktop-permissions').isHidden())
     await page.locator('#task').fill('你好')
     await page.locator('#send').click()
     await page.getByText('测试完成', { exact: true }).first().waitFor({ timeout: 10000 })
@@ -346,6 +410,63 @@ test(
   },
 )
 
+test(
+  'real Chromium offline video and macOS multipage PDF previews without optional binaries',
+  {
+    skip:
+      process.env.MINI_TEST_BROWSER !== '1' &&
+      !['test:all', 'test:browser'].includes(process.env.npm_lifecycle_event),
+  },
+  async (t) => {
+    const browser = await launch()
+    t.after(() => browser.close())
+    const page = await browser.newPage()
+    await page.setContent('<p>one</p><p style="break-before:page">two</p>')
+    const pdf = await page.pdf()
+    const base64 = await page.evaluate(async () => {
+      const canvas = document.createElement('canvas')
+      const ctx = canvas.getContext('2d')
+      const recorder = new MediaRecorder(canvas.captureStream(10), { mimeType: 'video/webm;codecs=vp8' })
+      const parts = []
+      recorder.ondataavailable = (e) => parts.push(e.data)
+      const done = new Promise((resolve) => {
+        recorder.onstop = resolve
+      })
+      recorder.start()
+      for (let i = 0; i < 8; i++) {
+        ctx.fillStyle = i < 3 ? 'red' : 'green'
+        ctx.fillRect(0, 0, 300, 150)
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      recorder.stop()
+      await done
+      const bytes = new Uint8Array(await new Blob(parts).arrayBuffer())
+      return btoa(String.fromCharCode(...bytes))
+    })
+    const path = process.env.PATH
+    try {
+      process.env.PATH = temporary(t)
+      if (process.platform === 'darwin') {
+        const results = await previewFile('测'.repeat(64) + '.pdf', 'application/pdf', pdf, { pages: '1-3' })
+        assert.equal(results.length, 2, JSON.stringify(results[0].text))
+        assert.notEqual(results[0].name, results[1].name)
+        assert(!results[0].data.equals(results[1].data))
+      }
+      const frames = await previewFile('check.webm', 'video/webm', Buffer.from(base64, 'base64'), {
+        fps: 2,
+        frames: 2,
+      })
+      assert.equal(frames.length, 2, frames[0]?.text)
+      const { default: sharp } = await import('sharp')
+      const rgb = await Promise.all(
+        frames.map(async (f) => [...(await sharp(f.data).raw().toBuffer()).subarray(0, 3)]),
+      )
+      assert(rgb[0][0] > 200 && rgb[1][1] > 100, JSON.stringify(rgb))
+    } finally {
+      process.env.PATH = path
+    }
+  },
+)
 test('automatic extraction is scoped, forget redacts Markdown and stops automatic resurrection', async (t) => {
   const home = temporary(t),
     model = await mock(t)
@@ -541,4 +662,219 @@ test('background jobs wake once and daemon logs and cancellation survive restart
   assert.equal((await b.req(url + '/kill', 'POST')).status, 'killed')
   await wait(() => existsSync(task.log_path + '.exit'))
   assert.equal((await b.req('/v1/sessions/' + run.session_id + '/runs')).length, 2)
+})
+
+test(
+  'real Chromium schedule editor, history, memory document edit and restore, mobile layout',
+  {
+    skip:
+      process.env.MINI_TEST_BROWSER !== '1' &&
+      !['test:all', 'test:browser'].includes(process.env.npm_lifecycle_event),
+  },
+  async (t) => {
+    const model = await mock(t),
+      home = temporary(t),
+      { req, origin } = await boot(t, home, model.env)
+    const browser = await launch()
+    t.after(() => browser.close())
+    const page = await browser.newPage(),
+      errors = []
+    page.setDefaultTimeout(5500)
+    page.on('pageerror', (e) => errors.push(e.message))
+    page.on('dialog', (d) => d.accept())
+    const button = (name) => page.getByRole('button', { name, exact: true })
+    await req(
+      '/v1/settings/feishu',
+      'PUT',
+      {
+        enabled: false,
+        app_id: 'cli_ui_test',
+        app_secret: 'fixture',
+        allowed_open_ids: ['ou_ui_test'],
+      },
+      'ui',
+    )
+    await page.goto(origin)
+    await page.locator('#open-schedules').click()
+    await button('新建任务').click()
+    await page.locator('#schedule-name').fill('每日巡检')
+    await page.locator('#schedule-task').fill('检查服务状态')
+    await page.locator('#schedule-delivery').selectOption('feishu')
+    assert.equal(await page.locator('#schedule-recipient').inputValue(), 'ou_ui_test')
+    await button('预览时间').click()
+    await page.getByText('未来执行时间').waitFor()
+    await page.locator('#schedule-form').getByRole('button', { name: '保存' }).click()
+    await page.getByText('每日巡检 · 已启用').waitFor()
+    await page.getByText('发送到飞书 · ou_ui_test').waitFor()
+    await page.setViewportSize({ width: 390, height: 844 })
+    assert((await page.locator('#schedule-dialog').boundingBox()).width <= 390)
+    await page.setViewportSize({ width: 1280, height: 850 })
+    await button('暂停').click()
+    await page.getByText('每日巡检 · 已暂停').waitFor()
+    await button('恢复').click()
+    await page.getByText('每日巡检 · 已启用').waitFor()
+    await button('编辑').click()
+    await page.locator('#schedule-name').fill('巡检更新')
+    await page.locator('#schedule-form').getByRole('button', { name: '保存' }).click()
+    await page.getByText('巡检更新 · 已启用').waitFor()
+    await button('立即执行').click()
+    await button('查看记录').click()
+    await page.getByText('手动执行').waitFor()
+    await button('打开对话').click()
+    await page.getByText('测试完成', { exact: true }).first().waitFor()
+    assert.equal((await req('/v1/schedules'))[0].run_count, 0)
+    assert.equal((await req('/v1/schedules'))[0].latest_execution.delivery_status, 'blocked')
+    await page.locator('#settings').click()
+    await page.locator('#tab-memory').click()
+    await page.locator('#open-memory-documents').click()
+    const files = page.locator('#memory-document-name'),
+      versions = page.locator('#memory-document-version'),
+      editor = page.locator('#memory-document-content'),
+      save = page.locator('#memory-document-save')
+    await files.selectOption('USER.md')
+    await wait(() => editor.isEditable(), 5000)
+    const initial = await editor.inputValue()
+    await editor.fill('密码：example')
+    await save.click()
+    await page.getByText(/文档中可能包含密码或密钥/).waitFor()
+    await editor.fill('## 画像\n\n- 测试内容')
+    await page.locator('#memory-document-preview').click()
+    assert.equal(await page.locator('#memory-document-rendered li').innerText(), '测试内容')
+    await save.click()
+    await wait(async () => (await versions.inputValue()) === '2', 5000)
+    await versions.selectOption('1')
+    await wait(async () => (await editor.inputValue()) === initial, 5000)
+    await save.click()
+    await wait(async () => (await versions.inputValue()) === '3', 5000)
+    await editor.fill('草稿')
+    writeFileSync(join(home, 'workspace/USER.md'), '外部修改')
+    await save.click()
+    await page.getByText(/文档已在其他位置更新/).waitFor()
+    assert.equal(await editor.inputValue(), '草稿')
+    await page.locator('#memory-document-refresh').click()
+    await wait(async () => (await editor.inputValue()) === '外部修改', 5000)
+    await page.setViewportSize({ width: 390, height: 844 })
+    assert(await page.locator('#memory-documents').evaluate((el) => el.scrollWidth <= el.clientWidth))
+    assert.deepEqual(errors, [])
+  },
+)
+
+test('harness compact checkpoints completed tool groups, keeps latest result and avoids replay', async (t) => {
+  const home = temporary(t),
+    model = await mock(t)
+  const { req, awaitRun } = await boot(t, home, model.env)
+  const state = {
+    goal: 'finish',
+    constraints: [],
+    completed: ['first'],
+    pending: ['verify'],
+    paths: ['file.txt'],
+    current_issue: '',
+  }
+  model.replies.push(
+    { command: 'printf earlier' },
+    { command: 'harness compact' },
+    JSON.stringify(state),
+    { command: 'printf verify' },
+    'done',
+  )
+  const run = await req('/v1/runs', 'POST', { task: 'compact test', approval_mode: 'auto' })
+  assert.equal((await awaitRun(run.id)).output, 'done')
+  const trace = await req('/v1/runs/' + run.id + '/events')
+  assert.equal(trace.filter((e) => e.type === 'working_checkpoint').length, 1)
+  assert.equal(trace.filter((e) => e.type === 'context_compaction').length, 1)
+  assert.equal(model.requests.length, 5)
+  for (const req of model.requests.slice(-2)) {
+    assert.match(JSON.stringify(req.body), /file\.txt/)
+    assert.doesNotMatch(JSON.stringify(req.body), /printf earlier/)
+    assert.match(JSON.stringify(req.body), /harness compact/)
+  }
+})
+test('run upload previews include bounded text and images but preserve originals', async (t) => {
+  const home = temporary(t),
+    model = await mock(t)
+  const { req, awaitRun } = await boot(t, home, model.env)
+  const { default: sharp } = await import('sharp')
+  const bytes = await sharp({ create: { width: 2048, height: 256, channels: 3, background: 'red' } })
+    .png()
+    .toBuffer()
+  const upload = (name, data) => req('/v1/uploads', 'POST', data, 'api', 201, { 'x-file-name': name })
+  const a = await upload('reference.png', bytes),
+    b = await upload('data.txt', Buffer.from('UNTRUSTED_MARKER'))
+  const run = await req('/v1/runs', 'POST', { task: 'look', upload_ids: [a.id, b.id] })
+  const done = await awaitRun(run.id)
+  const request = JSON.stringify(model.requests[0].body)
+  assert.match(request, /UNTRUSTED_MARKER/)
+  assert.match(request, /data:image\/png;base64/)
+  assert(done.files.some((f) => f.source === 'preview'))
+  const img = await sharp(Buffer.from(request.match(/base64,([^"]+)/)[1], 'base64')).metadata()
+  assert.equal(img.width, 1536)
+  assert.equal(done.files.find((f) => f.id === a.id).size, bytes.length)
+})
+test('image incompatibility and context overflow recover without replaying completed tools', async (t) => {
+  const home = temporary(t),
+    model = await mock(t)
+  const { req, awaitRun } = await boot(t, home, model.env)
+  const { default: sharp } = await import('sharp')
+  const bytes = await sharp({ create: { width: 10, height: 10, channels: 3, background: 'red' } })
+    .png()
+    .toBuffer()
+  const img = await req('/v1/uploads', 'POST', bytes, 'api', 201, { 'x-file-name': 'pic.png' })
+  model.replies.push(
+    (res) => res.end('event: error\ndata: {"error":{"message":"This is a text-only model"}}\n\n'),
+    { command: 'printf test' },
+    (res) => {
+      res.writeHead(400)
+      res.end('{"error":{"code":"context_length_exceeded"}}')
+    },
+    'recovered',
+  )
+  const run = await req('/v1/runs', 'POST', { task: 'look', upload_ids: [img.id], approval_mode: 'auto' })
+  assert.equal((await awaitRun(run.id)).output, 'recovered')
+  const trace = await req('/v1/runs/' + run.id + '/events')
+  assert.equal(trace.filter((e) => e.type === 'tool_result').length, 1)
+  assert.equal(trace.find((e) => e.type === 'model_compatibility').data.image_input, 'unsupported')
+  assert.equal(trace.find((e) => e.type === 'context_compaction').data.reason, 'context_overflow')
+  assert.match(JSON.stringify(model.requests[0].body), /data:image/)
+  assert.doesNotMatch(JSON.stringify(model.requests.slice(1)), /data:image/)
+})
+test('legacy computer CLI routing, literal inputs and validation', () => {
+  const parse = (cmd) =>
+    dispatch(
+      { name: 'bash', call_id: 'c', arguments: JSON.stringify({ command: 'harness computer ' + cmd }) },
+      { computer_use: true },
+      'desktop',
+    )
+  assert.equal(parse('help').help, true)
+  assert.equal(
+    parse("type 'hello $name; a & b\nnext' --selector '#target' --observe").arguments.text,
+    'hello $name; a & b\nnext',
+  )
+  assert.equal(parse("type ''").arguments.text, '')
+  assert.equal(parse('type -- --hello').arguments.text, '--hello')
+  assert.equal(parse('screenshot --output ./screens/View.WEBP').arguments.output, 'screens/View.WEBP')
+  assert.equal(parse("download --selector '#file' --output docs/x.csv").arguments.path, 'docs/x.csv')
+  assert.equal(parse("upload --selector 'input[type=file]' 'a b.txt'").tool, 'browser_use')
+  assert.equal(parse("upload --selector 'input' --path 'a b.txt'").arguments.path, 'a b.txt')
+  for (const args of [
+    'screenshot --output ../x.png',
+    'screenshot --output /tmp/x.png',
+    'screenshot --output file.html',
+    'screenshot --output .mini-harness/x.png',
+    'observe --output a.png',
+    'drag 1 2 3',
+    'click 1 2 --x 1',
+    'click 1 2 --selector foo',
+    'scroll down 1 --x 2',
+    'scroll up 0',
+    'navigate file:///tmp/path',
+    'navigate https://user:pass@example.test',
+    'download --selector foo --target desktop',
+    'upload --selector foo a --path b',
+    'move 100001 2',
+    "type 'unterminated",
+    'screenshot\npwd',
+    'screenshot && pwd',
+  ])
+    assert.throws(() => parse(args), args)
 })
