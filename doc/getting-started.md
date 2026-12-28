@@ -1,69 +1,51 @@
 # 安装与部署
 
-从仓库根目录执行命令。直接安装需要 Python 3.11 或更新版本。
+使用 Node.js 22.16+ 和 npm，推荐 Node.js 24。以下命令从仓库根目录执行。已有旧版数据时先阅读[迁移与回退](node.md)。
 
 ## macOS 桌面版
 
-在已登录的桌面打开终端，创建虚拟环境并安装。
+在已登录的桌面打开终端，首次安装会自动编译。
 
 ```bash
-harness_venv="$HOME/.mini-harness/venv"
-python3 -m venv "$harness_venv"
-source "$harness_venv/bin/activate"
-python -m pip install '.[desktop]'
-mini-harness local
+npm ci
+npx mini-harness
 ```
 
-如需把构建临时文件也留在用户目录，可以在激活虚拟环境后运行下面这段命令安装，再执行 `mini-harness local`。
+### macOS 登录自启
+
+在已登录的用户桌面，从源码仓库执行以下命令。第一次使用先完成 `npm ci`。若已有手动启动的前台服务，请先按 Ctrl+C 停止。脚本可以接管原来的 Mini Harness 登录项及临时服务。
 
 ```bash
-export PYTHONPYCACHEPREFIX="$HOME/.mini-harness/cache/python"
-(
-  install_dir=$(mktemp -d "$HOME/.mini-harness/install.XXXXXX") || exit
-  trap 'rm -rf "$install_dir"' EXIT
-  cp -R pyproject.toml harness workers "$install_dir/" &&
-    python -m pip install "${install_dir}[desktop]"
-)
+npm run deploy:macos
+npm run service:status
 ```
+
+部署会编译 TypeScript，将运行文件和锁定版本的生产依赖安装在 `~/Library/Application Support/mini-harness/releases/` 的独立目录中。切换前检查当前任务和端口归属。首次从旧版切换时，脚本会在旧进程退出后把 `~/.mini-harness/` 和原始 plist 备份到 `~/Library/Application Support/mini-harness/backups/` 下。备份含本机凭据，请妥善保管。后续部署保留上一个版本的启动配置和程序目录。
+
+登录图形桌面时，launchd 从 `~/Library/LaunchAgents/local.mini-harness.plist` 直接启动已部署的 Node 程序，监听 [127.0.0.1:8000](http://127.0.0.1:8000/)。启动无需下载依赖。异常退出后由 launchd 重试。桌面控制依赖已登录的图形会话。若系统要求，为新的 Node 进程授予相应桌面权限。
+
+- 更新源码后运行 `npm run deploy:macos`，有依赖变动时先运行 `npm ci`。
+- 仅重启当前已部署的版本用 `npm run service:restart`。编辑源码或重新编译不会直接修改运行中的版本。
+- 用 `npm run service:status` 检查进程、API、四个 Worker 和飞书连接。日志位于 `~/Library/Logs/mini-harness/local.log` 和 `local.error.log`。
+- 服务已运行时直接打开网页。需要同时试用源码可运行 `npx mini-harness --preview`，使用独立的 8010 端口和数据目录。
 
 ## Windows 桌面版
 
-在已登录的桌面打开 PowerShell。安装 Git for Windows 以使用默认的 Git Bash，也可[配置 WSL](workers.md#连接本地桌面)。
-
-```powershell
-py -3 -m venv "$env:USERPROFILE\.mini-harness\venv"
-& "$env:USERPROFILE\.mini-harness\venv\Scripts\python.exe" -m pip install '.[desktop]'
-& "$env:USERPROFILE\.mini-harness\venv\Scripts\mini-harness.exe" local
-```
+在已登录的桌面打开 PowerShell，运行相同的两条命令。安装 Git for Windows 提供 Git Bash。WSL 配置见 [Worker 指南](workers.md#连接本地桌面)。Windows 的实际桌面操作和文件交付仍需在目标机器上验收。
 
 ## 桌面权限与运行方式
 
-在 macOS 和 Windows 上，本地启动器会启动一个桌面 Worker 和三个浏览器 Worker，并默认启用桌面控制和 Bash（`MINI_DESKTOP_CONTROL=1`、`MINI_DESKTOP_BASH=1`）。设置 `MINI_DESKTOP_BASH=0` 可关闭桌面 Bash。
+本地启动器在 macOS 和 Windows 上会启动一个桌面 Worker 和三个浏览器 Worker，默认启用桌面控制和 Bash。设置 `MINI_DESKTOP_BASH=0` 可关闭桌面 Bash。使用 `npx mini-harness --headless` 可停用桌面 Worker。浏览器 Worker 仍然能以当前用户权限运行 Bash。
 
-操作 macOS 桌面需要为终端等启动应用授予屏幕录制与辅助功能权限。按 Ctrl+C 可停止服务和所有 Worker。 [桌面权限设置](workers.md#连接本地桌面)
+操作 macOS 桌面需要为终端等启动应用授权屏幕录制、辅助功能及相应的自动化权限。按 Ctrl+C 可停止服务和 Worker。显式创建的常驻任务可跨重启运行。[桌面权限设置](workers.md#连接本地桌面)
 
 ## 浏览器依赖
 
-本地启动器默认使用 Playwright 提供的独立 Chromium。首次使用前运行以下命令安装浏览器，并让安装命令与启动器使用同一个浏览器缓存目录。也可通过 `MINI_CLOUD_BROWSER_EXECUTABLE` 指定其他浏览器。
-
-```bash
-export PLAYWRIGHT_BROWSERS_PATH="$HOME/.mini-harness/cache/playwright"
-python -m playwright install chromium
-```
-
-在 Windows PowerShell 中使用 `$env:PLAYWRIGHT_BROWSERS_PATH = "$env:USERPROFILE\.mini-harness\cache\playwright"`，并用虚拟环境里的 `python.exe` 执行安装命令。
+首次需要网页操作时按顺序查找 `MINI_CLOUD_BROWSER_EXECUTABLE`、匹配的 Playwright 缓存、常用路径的 Chrome 或 Chromium。均不可用时尝试下载 Chromium Headless Shell。离线部署可提前指定可执行文件或在源码目录执行 `npx playwright install chromium --only-shell`。安装与运行时请使用同一个 `PLAYWRIGHT_BROWSERS_PATH`。Linux 还需要浏览器运行库。
 
 ## Linux 无桌面模式
 
-安装浏览器 Worker 依赖并按上一节准备 Chromium。Linux 上 `mini-harness local` 默认启动浏览器 Worker，`--headless` 可显式选择这一模式。
-
-```bash
-python3 -m venv "$HOME/.mini-harness/venv"
-source "$HOME/.mini-harness/venv/bin/activate"
-python -m pip install '.[cloud]'
-```
-
-完成浏览器安装后，运行 `mini-harness local --headless`。
+Linux 默认启动三个浏览器 Worker。安装依赖后可直接运行 `npx mini-harness --headless`。仅需 API 服务时使用 `npx mini-harness serve`，提前设置 `HARNESS_API_TOKEN` 和 `HARNESS_WORKER_SECRET` 并单独启动 Worker。
 
 ## Docker Compose
 
@@ -106,7 +88,7 @@ API 默认只监听宿主机的 `127.0.0.1:8000`。可在 `compose.env` 中设�
 
 会话数据库、上传文件、任务产物和配置默认保存在 `~/.mini-harness/data/`。可用 `HARNESS_DATA_DIR` 指定其他数据目录，启动器也从该目录读取 `local.env`。已有仓库内 `.harness/` 数据的用户可先停止服务，再将整个目录移到 `~/.mini-harness/data/`。如果目标目录已有数据，应先备份并选择要使用的目录。
 
-本地服务和 Worker 以 `~/.mini-harness/` 为进程工作目录，临时文件放在 `tmp/`。桌面和浏览器 Worker 的任务工作区分别位于 `workspaces/` 和 `browser-workspaces/`，可用 `MINI_WORKER_WORKSPACE_ROOT` 覆盖。Python、Playwright 和 pytest 缓存位于 `cache/` 下。
+默认的桌面和浏览器工作区分别位于 `~/.mini-harness/workspaces/` 和 `~/.mini-harness/browser-workspaces/`，可用 `MINI_WORKER_WORKSPACE_ROOT` 覆盖。使用独立的 `HARNESS_DATA_DIR` 时，Node 版默认把工作区放在该目录下。旧版自定义部署请核对工作区路径。
 
 ## 更新与重启
 

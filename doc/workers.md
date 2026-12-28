@@ -2,7 +2,7 @@
 
 ## 连接本地桌面
 
-在要操作的桌面上安装 `python -m pip install -e '.[desktop]'`，设置下列变量，再运行 `python -m workers.desktop`。
+在要操作的桌面上从仓库根目录执行 `npm ci`，设置下列变量，再运行 `npx mini-harness worker desktop`。
 
 | 变量 | 用途 |
 | --- | --- |
@@ -24,7 +24,7 @@ Windows 上浏览器 Worker 的 Bash 与桌面 Worker 共用 `MINI_DESKTOP_BASH_
 
 ### 暂停与恢复
 
-运行 `python -m workers.desktop --pause` 可暂停 Worker。操作当前桌面时，也可以把鼠标移至主屏幕角落触发暂停。用 `python -m workers.desktop --resume` 解除本地暂停。结束 Worker 进程会断开远程控制。
+运行 `npx mini-harness worker desktop --pause` 可暂停 Worker。操作当前桌面时，也可以把鼠标移至主屏幕角落触发暂停。用 `npx mini-harness worker desktop --resume` 解除本地暂停。结束 Worker 进程会断开远程控制。
 
 ### 远程连接
 
@@ -34,7 +34,7 @@ Windows 上浏览器 Worker 的 Bash 与桌面 Worker 共用 `MINI_DESKTOP_BASH_
 
 Docker 中的 Worker 串行处理 Run，同一会话复用工作目录，每次 Run 使用新的 Chromium 浏览器上下文。下载路径和上传文件都相对于会话目录。各 Worker 的工作区使用独立持久卷，运行结束或 Worker 重启后保留；需由管理员按需清理，不要在会话仍需使用时删除。截图和工具轨迹保存在服务端。容器是云端的隔离边界。共享一个 Worker 容器的任务应属于同一信任域。部署时，将 Worker 与内网服务和宿主机敏感资源隔开。对不可信任务使用独立的 Worker 容器，并保留 Bash 审批。
 
-也可以单独运行 `mini-harness serve` 和 `python -m workers.cloud` 来开发与测试。先按[无桌面安装步骤](getting-started.md#linux-无桌面模式)安装 `[cloud]` 依赖和 Chromium。为每个浏览器 Worker 设置不同的 `MINI_WORKER_ID`，即可增加并行容量。开发用 Worker 进程会以当前账号运行，其 Bash 拥有该账号的权限。
+也可以单独运行 `npx mini-harness serve` 和 `npx mini-harness worker cloud` 来开发与测试。先按[安装步骤](getting-started.md#linux-无桌面模式)准备 Node 和浏览器。为每个浏览器 Worker 设置不同的 `MINI_WORKER_ID`，即可增加并行容量。开发用 Worker 进程会以当前账号运行，其 Bash 拥有该账号的权限。
 
 ## Computer CLI
 
@@ -92,7 +92,7 @@ macOS、内置 Chromium 和共享的 Chrome 网页支持 `state`。macOS 通过�
 
 ### 操作已经打开的 Chrome 标签页
 
-当用户明确要求使用已有 Chrome 页面时，桌面 Worker 可通过 [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) 连接。用户在对应 Chrome 个人资料中安装扩展，并在每次连接时亲自选择允许共享的网页。默认使用 `Default`，其他个人资料可在启动桌面 Worker 前设置环境变量 `MINI_CHROME_PROFILE="Profile 1"`。无需开放调试端口。详见 [Playwright 连接参数](https://playwright.dev/python/docs/api/class-browsertype#browser-type-connect-over-cdp)。
+当用户明确要求使用已有 Chrome 页面时，桌面 Worker 可通过 [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) 连接。用户在对应 Chrome 个人资料中安装扩展，并在每次连接时亲自选择允许共享的网页。默认使用 `Default`，其他个人资料可在启动桌面 Worker 前设置环境变量 `MINI_CHROME_PROFILE="Profile 1"`。无需开放调试端口。详见 [Playwright 连接参数](https://playwright.dev/docs/api/class-browsertype#browser-type-connect-over-cdp)。
 
 下列命令由 Agent 在同一轮任务内逐条调用。连接后等待用户在 Chrome 确认，最长 90 秒。多个共享页必须显式选页。示例中的页号和控件编号以实际返回为准。
 

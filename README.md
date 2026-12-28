@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="harness/api/web/logo.svg" width="88" height="88" alt="Mini Harness Logo">
+  <img src="harness/api/web/logo-light.svg" width="88" height="88" alt="Mini Harness Logo">
 </p>
 <h1 align="center">Mini Harness</h1>
 <p align="center">A lightweight agent runtime with cross-session memory and a single Bash tool for desktop and browser control.</p>
@@ -15,16 +15,18 @@
 
 ## Quick Start
 
-On macOS with Python 3.11 or later, run these commands from the repository root.
+This preview uses Node.js 22.16+ (24 recommended) and TypeScript. Run these commands from the repository root.
 
 ```bash
-python3 -m venv .venv && .venv/bin/python -m pip install -e '.[desktop]'
-.venv/bin/mini-harness local
+npm ci
+npx mini-harness
 ```
 
-After installation, run only the second line to start Mini Harness.
+The install step builds the CLI. Subsequent launches need only the second command. The server, workers and npm package run without Python. This preview has not been published to the public registry.
 
-The launcher enables local desktop control and Bash. In the [local Web UI](http://127.0.0.1:8000/), open Settings → Model providers (设置 → 模型供应商). Add a Chat Completions provider or choose **Continue with ChatGPT**, authorize plan usage, pick a model and click 启用套餐. Use [mini-harness model list](doc/usage.md#全局默认模型) to view models and `mini-harness model set 2` to switch the global default. Personal plan usage is available for the local UI, local CLI and an [explicitly linked personal Feishu chat](doc/feishu.md#在飞书切换-chatgpt-套餐). Schedules and external API clients keep the API provider. See the [protocol comparison in Chinese](doc/chat-completions-vs-responses.md).
+**If an older instance is running**, use `npx mini-harness --preview` to start an isolated headless instance on port 8010. See the [migration guide in Chinese](doc/node.md) for running an isolated preview and switching over safely.
+
+The launcher enables local desktop control and Bash. In the [local Web UI](http://127.0.0.1:8000/), open Settings → Model providers (设置 → 模型供应商). Add a Chat Completions provider or choose **Continue with ChatGPT**, authorize plan usage, pick a model and click 启用套餐. Use [mini-harness model list](doc/usage.md#全局默认模型) to view models and `npx mini-harness model set 2` to switch the global default. Personal plan usage is available for the local UI, local CLI and an [explicitly linked personal Feishu chat](doc/feishu.md#在飞书切换-chatgpt-套餐). Schedules and external API clients keep the API provider. See the [protocol comparison in Chinese](doc/chat-completions-vs-responses.md).
 
 The setup guide covers browser dependencies, macOS permissions, and setup on Windows, Linux, and Docker. [Installation and deployment](doc/getting-started.md)
 

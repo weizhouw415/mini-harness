@@ -167,6 +167,6 @@ Responses 中 `output[0]` 可能是推理条目或工具调用。假定第一个
 
 ## 代码索引
 
-- [登录、刷新和撤销](../harness/siwc.py)与[本机配置接口](../harness/api/chatgpt.py)
-- [Responses 请求与事件解析](../harness/core/responses.py)和[原有 Chat Completions 实现](../harness/core/llm.py)
-- [任务选择与工具执行](../harness/core/agent.py)、[模型设置面板](../harness/api/web/chatgpt.js)与[模拟集成测试](../tests/test_siwc.py)
+- [登录、刷新和撤销](../src/accounts.ts)与[本机配置接口](../src/server.ts)
+- [Responses 和 Chat Completions 请求与事件解析](../src/models.ts)
+- [任务选择与工具执行](../src/agent.ts)、[模型设置面板](../harness/api/web/chatgpt.js)与[模拟集成测试](../test/integrations.test.mjs)

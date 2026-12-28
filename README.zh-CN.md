@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="harness/api/web/logo.svg" width="88" height="88" alt="Mini Harness 标志">
+  <img src="harness/api/web/logo-light.svg" width="88" height="88" alt="Mini Harness 标志">
 </p>
 <h1 align="center">Mini Harness</h1>
 <p align="center">轻量 Agent 运行时，用一个 Bash 工具操作桌面与浏览器，支持跨会话记忆。</p>
@@ -15,16 +15,20 @@
 
 ## 快速开始
 
-在 macOS 上使用 Python 3.11+，从仓库根目录运行。
+当前为 Node.js + TypeScript 迁移预览版。使用 Node.js 22.16 或更高版本（推荐 24）和 npm，在仓库根目录运行。
 
 ```bash
-python3 -m venv .venv && .venv/bin/python -m pip install -e '.[desktop]'
-.venv/bin/mini-harness local
+npm ci
+npx mini-harness
 ```
 
-安装一次后，日常启动只运行第二行。
+首次安装会自动编译，之后只需第二行。启动、构建和 Worker 均不需要 Python。包尚未发布到公共 npm 仓库，请从源码或本地安装包启动。
 
-启动器会启用本机桌面控制和 Bash。在[本地 Web UI](http://127.0.0.1:8000/) 打开「设置 → 模型供应商」。可添加兼容 Chat Completions 的 API 供应商，也可点击 **Continue with ChatGPT**，授权后选模型并点击「启用套餐」。通过 [mini-harness model list](doc/usage.md#全局默认模型) 查看候选，用 `mini-harness model set 2` 切换全局默认。个人套餐支持本机网页、本机 CLI 和[已绑定本人身份的飞书私聊](doc/feishu.md#在飞书切换-chatgpt-套餐)。定时任务和对外接口使用 API 配置。参见[两种接口和计费方式的区别](doc/chat-completions-vs-responses.md)。
+**旧版仍在运行时**，运行 `npx mini-harness --preview`，打开 [http://127.0.0.1:8010](http://127.0.0.1:8010)。预览默认关闭桌面控制，数据单独存放。正式接管旧数据前请阅读[迁移说明](doc/node.md)。
+
+macOS 需要[登录自启](doc/getting-started.md#macos-登录自启)时，从源码目录运行 `npm run deploy:macos`。部署后直接访问本机网页，用 `npm run service:status` 查看服务状态。
+
+启动器会启用本机桌面控制和 Bash。在[本地 Web UI](http://127.0.0.1:8000/) 打开「设置 → 模型供应商」。可添加兼容 Chat Completions 的 API 供应商，也可点击 **Continue with ChatGPT**，授权后选模型并点击「启用套餐」。通过 [mini-harness model list](doc/usage.md#全局默认模型) 查看候选，用 `npx mini-harness model set 2` 切换全局默认。个人套餐支持本机网页、本机 CLI 和[已绑定本人身份的飞书私聊](doc/feishu.md#在飞书切换-chatgpt-套餐)。定时任务和对外接口使用 API 配置。参见[两种接口和计费方式的区别](doc/chat-completions-vs-responses.md)。
 
 其他平台的启动步骤、浏览器依赖和 macOS 桌面权限都在部署指南里。 [安装与部署](doc/getting-started.md)
 

@@ -11,7 +11,7 @@ Agent 根据任务选用命令。打开网站、填表或下载文件时用 `har
 
 ## 命令行
 
-在已安装 Mini Harness 的终端中设置 `HARNESS_API_TOKEN`。本地启动时可从 `~/.mini-harness/data/local.env` 读取该值，Compose 部署使用 `compose.env` 中的同名变量。如果服务使用其他地址或端口，同时设置 `HARNESS_URL`。
+下方示例中的 `mini-harness` 指 npm 提供的 CLI。在仓库或安装目录中请使用 `npx mini-harness`。本机 CLI 默认从数据目录的 `local.env` 读取令牌。通过 `--port` 选择其他本机端口。指定 `HARNESS_URL` 或 `--url` 时需要同时设置 `HARNESS_API_TOKEN`。
 
 ```bash
 mini-harness workers
@@ -27,7 +27,7 @@ CLI 默认与网页一样按操作自动选择环境。需要固定到指定节�
 
 ### 全局默认模型
 
-在本机运行以下命令。若尚未激活项目虚拟环境，可在项目根目录把命令开头的 `mini-harness` 换成 `.venv/bin/mini-harness`。
+在本机运行以下命令，例如 `npx mini-harness model list`。
 
 ```bash
 mini-harness model                   # 当前默认模型
@@ -39,7 +39,7 @@ mini-harness model default           # 切回最近的全局 API 默认模型
 mini-harness model list --json       # 供脚本读取
 ```
 
-`model` 直接更新运行中服务的配置，重启后仍保留。默认本机地址 `http://127.0.0.1:8000` 上，若未设置 `HARNESS_API_TOKEN`，此命令可使用本机 `local.env` 中的令牌。其他本机端口需显式提供令牌。远程地址不提供模型管理。`run` 等其他命令仍按前文配置令牌。
+`model` 直接更新运行中服务的配置，重启后仍保留。默认本机地址 `http://127.0.0.1:8000` 上，若未设置 `HARNESS_API_TOKEN`，此命令可使用本机 `local.env` 中的令牌。远程地址不提供模型管理。
 
 - **API 模型**会成为该供应商的默认模型，并将该供应商设为全局默认。跟随默认的网页、CLI、飞书、定时任务和外部 API 都会使用它。正在运行的 API 任务也可能从下一次请求开始使用新模型。已在飞书用 `/model` 单独选择的会话保持原选择。
 - **ChatGPT 套餐**需要先在网页登录。选择后，本机网页和本机 `mini-harness run` 的新任务使用套餐。`chatgpt` 选取该账号当前模型，未选过时使用账号列表首个可用模型。多账号时用编号，也可用唯一的 `ChatGPT/模型名`。套餐失效或超额时需手动处理。
@@ -93,13 +93,9 @@ mini-harness schedule delete SCHEDULE_ID
 
 ## 上下文压缩
 
-模型上下文有限，长任务或延续旧会话时提示词可能超出模型窗口。Mini Harness 会自动压缩上下文并继续任务，而不是直接失败：
+Node 预览版按 `HARNESS_CONTEXT_CHARS`（默认 48000 字符）选择近期对话和当前工具结果。较早的内容会被提取为短片段。遇到上下文超限时会缩减输入并重试，原始消息和事件保留在数据库里。
 
-- 会话历史超过上下文预算（`HARNESS_CONTEXT_CHARS`，默认 48000 字符）时，较早的 Run 会被摘要为压缩记录，当前 Run 的已完成步骤生成工作检查点。
-- 模型服务返回上下文超限错误时自动重试：先摘要历史，仍超限则进一步截断大型工具结果和图片预览，最多两次。原始运行记录始终保留，可在运行轨迹中查看。
-- 摘要持久保存，同一会话的后续 Run 直接复用，不会重复请求模型。
-
-也可以主动触发压缩：模型在 Bash 中执行单独的 `harness compact`，或在终端运行 `mini-harness compact RUN_ID`（对应 `POST /v1/runs/RUN_ID/compact`）。压缩在下一个模型步骤前生效，运行轨迹会显示「上下文已压缩」。已结束的任务不能压缩；失败后延续会话时，新 Run 会自动压缩旧历史。
+在终端运行 `npx mini-harness compact RUN_ID` 或让模型单独执行 `harness compact` 可以主动请求压缩。压缩在下一个模型步骤前生效，已结束的任务不能压缩。
 
 ## 上传附件与查看产物
 
