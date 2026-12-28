@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from harness.api.chatgpt import Selection, chatgpt_router
+from harness.api.chatgpt import ModelChoice, Selection, chatgpt_router
 from harness.api.memory_documents import document_router
 from harness.api.model_cli import cli_model_router
 from harness.siwc import Accounts
@@ -352,6 +352,7 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
     web_media_types = {
         "index.html": "text/html",
         "logo.svg": "image/svg+xml",
+        "logo-light.svg": "image/svg+xml",
         "app.js": "text/javascript",
         "chatgpt.js": "text/javascript",
         "schedule.js": "text/javascript",
@@ -683,10 +684,13 @@ def create_app(settings: Settings | None = None, *, llm=None, worker_manager=Non
         return providers_status()
 
     @app.put("/ui/providers/{provider_id}/activate", include_in_schema=False)
-    async def activate_provider(request: Request, provider_id: str):
+    async def activate_provider(request: Request, provider_id: str, choice: ModelChoice | None = None):
         require_local_model_access(request)
         require_provider(provider_id)
-        model_config.activate(provider_id)
+        try:
+            model_config.activate(provider_id, model=choice.model if choice else None)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
         accounts.use_api()
         return providers_status()
 

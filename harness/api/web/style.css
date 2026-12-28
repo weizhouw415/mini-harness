@@ -335,13 +335,21 @@ main:has(.empty:not([hidden])) .starters {
 }
 .empty { text-align: center; }
 .hero-mark { width: 46px; height: 46px; }
+:where(html[data-theme="light"]) {
+  .mark { box-shadow: 0 3px 8px #5646c728; }
+  .hero-mark { box-shadow: 0 0 0 7px var(--soft), 0 9px 22px #5646c733; }
+}
+
 .empty h1 {
+  display: grid;
+  overflow: hidden;
   margin: 16px 0 0;
-  font-size: clamp(24px, 3vw, 32px);
+  font-size: min(8vw, clamp(24px, 3vw, 32px));
   line-height: 1.35;
   font-weight: 550;
   letter-spacing: -.025em;
 }
+.empty h1 span { grid-area: 1 / 1; white-space: nowrap; }
 .starters button {
   display: flex;
   align-items: center;
@@ -659,7 +667,7 @@ dialog::backdrop { background: #27213f64; }
 dialog h2 { margin: 0 0 16px; font-size: 20px; }
 dialog h3 { margin: 0 0 16px; font-size: 15px; }
 dialog label { font-size: 13px; font-weight: 600; }
-dialog input:not([type="checkbox"]), dialog textarea {
+dialog input:not([type="checkbox"], [type="radio"]), dialog textarea {
   display: block;
   width: 100%;
   margin: 5px 0 15px;
@@ -670,16 +678,6 @@ dialog input:not([type="checkbox"]), dialog textarea {
 }
 
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.provider-intro { margin: -6px 0 14px; color: var(--muted); font-size: 13px; }
-#provider-list { display: grid; gap: 9px; margin-bottom: 16px; }
-.provider-empty { margin: 0; padding: 20px 10px; color: var(--muted); text-align: center; font-size: 13px; }
-.provider-card { padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
-.provider-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.provider-name { min-width: 0; overflow-wrap: anywhere; font-size: 14px; font-weight: 650; }
-.provider-active { flex: none; padding: 2px 7px; border-radius: 99px; background: var(--soft); color: var(--accent); font-size: 11px; }
-.provider-detail { margin: 5px 0 10px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.provider-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.provider-actions button { padding: 5px 9px; font-size: 12px; }
 .capability-intro { margin: -5px 0 14px; color: var(--muted); font-size: 13px; }
 .capability-option {
   display: flex;

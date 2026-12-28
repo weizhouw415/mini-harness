@@ -14,11 +14,11 @@ const chatgptPanel = (() => {
     line.classList.toggle("plan-error", error);
   }
 
-  function button(label, action, css = "") {
+  function button(label, action, css = "", container = "plan-actions") {
     const node = element("button", label, css);
     node.type = "button";
     node.addEventListener("click", action);
-    $("plan-actions").append(node);
+    $(container).append(node);
     return node;
   }
 
@@ -43,11 +43,11 @@ const chatgptPanel = (() => {
     const linked = binding?.id === profile.id;
     if (!linked && (!profile.granted || !open_ids.length || !profile.models.length || profile.limited)) return;
     panel.hidden = false;
-    const heading = element("div", linked ? "本人飞书私聊 · 已绑定" : "本人飞书私聊", "provider-name");
+    const heading = element("summary", linked ? "本人飞书私聊 · 已绑定" : "本人飞书私聊");
     const info = linked
       ? "默认套餐模型 " + binding.model + "。在飞书发送 /model chatgpt 切换，/model default 切回 API。"
       : "仅绑定自己的 Open ID。绑定后，在飞书私聊发送 /model chatgpt 才会使用套餐。";
-    panel.append(heading, element("p", info, "provider-detail"));
+    panel.append(heading, element("p", info));
     const row = element("div", undefined, "plan-binding");
     const select = element("select");
     select.id = "plan-feishu-owner";
@@ -76,17 +76,22 @@ const chatgptPanel = (() => {
     panel.append(row);
   }
 
+  function open() {
+    $("plan-account-settings").open = false;
+    $("plan-feishu").open = false;
+    render();
+    $("plan-card").showModal();
+    $("plan-card").querySelector(".provider-body").scrollTop = 0;
+  }
+
   function render() {
     const plan = modelConfig.chatgpt;
-    $("plan-card").hidden = !plan;
     if (!plan) return;
-    const { profiles, selected, ready } = plan;
-    const badge = $("plan-badge");
-    badge.hidden = !selected;
-    const active = profiles.find(p => p.id === selected?.id);
-    badge.textContent = ready ? "使用中" : active?.limited ? "已达限额" : "需配置";
+    const { profiles, selected } = plan;
     $("plan-actions").replaceChildren();
     $("plan-choices").replaceChildren();
+    $("plan-account-actions").replaceChildren();
+    $("plan-account-settings").hidden = true;
     $("plan-feishu").replaceChildren();
     $("plan-feishu").hidden = true;
     status();
@@ -107,9 +112,9 @@ const chatgptPanel = (() => {
       return;
     }
     const profile = profiles.find(p => p.id === (focusId || selected?.id)) || profiles[0];
-    if (selected && profile.id !== selected.id && active) badge.textContent = (ready ? "使用中 · " : "已选 · ") + active.label;
     const picker = choice("账号", "plan-account", profiles.map(p => [
-      p.label + (!p.connected ? " · 已退出" : !p.granted ? " · 未授权" : ""), p.id,
+      p.label + (!p.connected ? " · 已退出" : !p.granted ? " · 未授权" :
+        selected?.id === p.id && plan.ready ? " · 使用中" : ""), p.id,
     ]), profile.id);
     picker.onchange = () => {
       focusId = picker.value;
@@ -137,14 +142,15 @@ const chatgptPanel = (() => {
         model.disabled = true;
         status("暂无可用模型，请刷新列表。");
       }
-      button("刷新模型", () => action(profile.id, "models"));
+      button("刷新模型", () => action(profile.id, "models", model.value));
     } else {
       status(profile.connected ? "账号已登录，请重新授权使用套餐。" : "请重新登录或手动启用 API 供应商。");
     }
-    button(profile.granted ? "重新授权" : "Continue with ChatGPT", () => signIn(profile.id),
-      profile.granted ? "" : "plan-signin");
-    if (profile.connected) button("退出登录", () => action(profile.id, "logout"));
-    button("添加账号", () => signIn(null));
+    $("plan-account-settings").hidden = false;
+    if (!profile.granted) button("Continue with ChatGPT", () => signIn(profile.id), "plan-signin");
+    button("添加账号", () => signIn(null), "", "plan-account-actions");
+    if (profile.granted) button("重新授权", () => signIn(profile.id), "", "plan-account-actions");
+    if (profile.connected) button("退出登录", () => action(profile.id, "logout"), "danger", "plan-account-actions");
     if (plan.feishu) showFeishu(plan, profile);
   }
 
@@ -162,20 +168,22 @@ const chatgptPanel = (() => {
       logout: ["", "DELETE", "正在退出…", "已退出登录，保留账号标识以便下次连接。"],
     };
     const [suffix, method, loading, success] = operations[operation];
-    $("plan-card").querySelectorAll("button,select").forEach(node => { node.disabled = true; });
+    $("plan-card").querySelectorAll(".provider-body button,select").forEach(node => { node.disabled = true; });
     status(loading);
     let error, result;
     try {
-      result = await api(account(id) + suffix, {method, body: model ? {model, ...extra} : undefined, timeout: 65000});
+      const body = model && operation !== "models" ? {model, ...extra} : undefined;
+      result = await api(account(id) + suffix, {method, body, timeout: 65000});
     } catch (e) {
       error = e;
     }
     try {
       await loadModel();
       showProviderList();
-      if (["test", "bind"].includes(operation) && $("plan-model")) {
-        $("plan-model").value = model;
-        $("plan-model").onchange?.();
+      const picker = $("plan-model");
+      if (["test", "bind", "models"].includes(operation) && picker && [...picker.options].some(o => o.value === model)) {
+        picker.value = model;
+        picker.onchange?.();
       }
       if (error) status(error.message, true);
       else if (result.revoked === false) status("已在本机退出。请前往 ChatGPT 设置确认撤销授权。", true);
@@ -195,7 +203,7 @@ const chatgptPanel = (() => {
     if (!login) return;
     if (login.id) void api(base + "/login/" + login.id, {method: "DELETE"}).catch(() => {});
     if (login.popup && !login.popup.closed) login.popup.close();
-    render();
+    if ($("plan-card").open) render();
   }
 
   async function signIn(profile) {
@@ -223,7 +231,7 @@ const chatgptPanel = (() => {
         pending = null;
         focusId = state.profile;
         if (popup && !popup.closed) popup.close();
-        if (state.welcome && $("model-dialog").open) $("plan-welcome").showModal();
+        if (state.welcome && $("plan-card").open) $("plan-welcome").showModal();
         if (state.granted) await action(state.profile, "models");
         else {
           await loadModel();
@@ -239,5 +247,5 @@ const chatgptPanel = (() => {
     }
   }
 
-  return {render, cancel};
+  return {open, render, cancel};
 })();

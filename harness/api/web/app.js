@@ -1489,10 +1489,14 @@ async function loadModel() {
   const provider = modelConfig.providers.find(item => item.id === modelConfig.active_provider_id);
   const plan = modelConfig.chatgpt;
   const selected = plan?.selected;
-  const label = selected ? selected.model : provider?.model;
+  const account = plan?.profiles.find(profile => profile.id === selected?.id);
+  const label = selected ? account?.models.find(m => m.slug === selected.model)?.display_name || selected.model : provider?.model;
   const source = selected ? "ChatGPT 套餐" : provider?.name;
   setText($("current-model").querySelector("span"), label || "模型设置");
   $("current-model").title = source ? source + " · " + label + " · 模型设置" : "模型设置";
+  setText($("model-source"), source ? " · " + source : "");
+  setText($("model-name"), label || "尚未选择模型");
+  $("model-name").title = label || "";
   $("plan-indicator").hidden = !selected;
   setText($("plan-indicator").querySelector("span"), plan?.ready ? "正在使用 ChatGPT 套餐" : "ChatGPT 套餐需要重新配置");
   if (!modelConfig.providers.length) {
@@ -1507,46 +1511,150 @@ function modelError(message = "") {
   $("model-error").hidden = !message;
 }
 
+function providerRow(type, name, detail, state, manage) {
+  const row = $("provider-row-template").content.firstElementChild.cloneNode(true);
+  row.querySelector(".provider-symbol").append($(type + "-symbol").content.cloneNode(true));
+  row.querySelector(".provider-name").textContent = name;
+  row.querySelector(".provider-meta").textContent = detail;
+  if (state) {
+    const tag = row.querySelector(".provider-badge");
+    tag.textContent = {current: "使用中", api: "默认 API", missing: "需配置", limited: "已达限额"}[state];
+    tag.dataset.state = state;
+    tag.hidden = false;
+  }
+  row.addEventListener("click", manage);
+  return row;
+}
+
 function showProviderList() {
-  $("api-key").value = "";
-  $("model-form").hidden = true;
-  $("provider-list-view").hidden = false;
-  modelError();
-  chatgptPanel.render();
+  const {chatgpt: plan, providers, active_provider_id} = modelConfig;
   const list = $("provider-list");
   list.replaceChildren();
-  if (!modelConfig.providers.length) {
-    list.append(element("p", "尚未添加 API 供应商。使用 ChatGPT 套餐时可留空。", "provider-empty"));
-    return;
+  if (plan) {
+    const active = plan.profiles.find(p => p.id === plan.selected?.id);
+    const connected = plan.profiles.filter(p => p.connected);
+    const models = new Set(connected.filter(p => p.granted).flatMap(p => p.models.map(m => m.slug)));
+    const state = !plan.selected ? "" : plan.ready ? "current" : active?.limited ? "limited" : "missing";
+    const detail = connected.length ? models.size + " 个模型 · " + connected.length + " 个账号" : "未连接 · 使用个人套餐";
+    list.append(providerRow("chatgpt", "ChatGPT 套餐", detail, state, chatgptPanel.open));
+    if ($("plan-card").open) chatgptPanel.render();
   }
-  for (const provider of modelConfig.providers) {
-    const card = element("div", undefined, "provider-card");
-    const heading = element("div", undefined, "provider-heading");
-    heading.append(element("span", provider.name, "provider-name"));
-    if (provider.id === modelConfig.active_provider_id) {
-      heading.append(element("span", modelConfig.chatgpt?.selected ? "默认 API" : "使用中", "provider-active"));
-    }
-    const detail = element("p", provider.model + " · " + provider.base_url + " · " + (provider.models || [provider.model]).length + " 个模型", "provider-detail");
-    const actions = element("div", undefined, "provider-actions");
-    function button(label, action) {
-      const control = element("button", label);
-      control.type = "button";
-      control.addEventListener("click", action);
-      actions.append(control);
-    }
-    if (modelConfig.chatgpt?.selected || provider.id !== modelConfig.active_provider_id) {
-      button("启用", () => void updateProvider(provider, "activate"));
-    }
-    button("编辑", () => editProvider(provider));
-    button("删除", () => void updateProvider(provider, "delete"));
-    card.append(heading, detail, actions);
-    list.append(card);
+  for (const provider of providers) {
+    const current = provider.id === active_provider_id;
+    const state = !provider.model ? "missing" : !current ? "" : plan?.selected ? "api" : "current";
+    const host = URL.canParse(provider.base_url) ? new URL(provider.base_url).host : provider.base_url;
+    const detail = provider.models.length + " 个模型 · " + host;
+    list.append(providerRow("api", provider.name, detail, state, () => editProvider(provider)));
   }
+  $("switch-model").hidden = !providers.some(p => p.models.length) &&
+    !plan?.profiles.some(p => p.granted && !p.limited && p.models.length);
 }
+
+function openModelPicker() {
+  const dialog = $("model-picker");
+  const form = $("model-picker-form");
+  const submit = form.querySelector("[type=submit]");
+  const search = $("model-search");
+  const list = $("model-options");
+  const error = $("model-picker-error");
+  const {chatgpt: plan, providers, active_provider_id} = modelConfig;
+  const choices = [];
+  search.value = "";
+  list.replaceChildren();
+  error.hidden = true;
+
+  function group({name, id, models, current, apiDefault, isPlan = false}) {
+    if (!models.length) return;
+    const section = element("section");
+    section.setAttribute("role", "group");
+    section.setAttribute("aria-label", name);
+    section.append(element("h3", name));
+    for (const {slug, display_name} of models) {
+      const row = element("label");
+      const radio = element("input");
+      radio.type = "radio";
+      radio.name = "model";
+      radio.value = String(choices.length);
+      radio.checked = current === slug;
+      row.append(radio, element("span", display_name));
+      if (radio.checked) row.append(element("small", "当前"));
+      else if (apiDefault === slug) row.append(element("small", "默认 API"));
+      section.append(row);
+      choices.push({row, id, slug, isPlan, current: radio.checked,
+        match: [name, display_name, slug].join(" ").toLowerCase()});
+    }
+    list.append(section);
+  }
+
+  for (const profile of plan?.profiles || []) {
+    if (!profile.granted || profile.limited) continue;
+    group({
+      name: "ChatGPT 套餐" + (plan.profiles.length > 1 ? " · " + profile.label : ""),
+      id: profile.id, models: profile.models, isPlan: true,
+      current: plan.selected?.id === profile.id ? plan.selected.model : null,
+    });
+  }
+  for (const provider of providers) {
+    const apiDefault = provider.id === active_provider_id ? provider.model : null;
+    group({
+      name: provider.name, id: provider.id, apiDefault,
+      models: provider.models.map(id => ({slug: id, display_name: id})),
+      current: plan?.selected ? null : apiDefault,
+    });
+  }
+
+  const empty = element("p", "没有匹配的模型", "provider-empty");
+  list.append(empty);
+  function selected() {
+    const choice = choices[list.querySelector("input:checked")?.value];
+    return choice && !choice.row.hidden && !choice.current ? choice : null;
+  }
+  function update() {
+    const choice = selected();
+    submit.disabled = !choice;
+    error.hidden = true;
+    $("model-picker-note").textContent = !choice ? "为本机网页和命令行选择默认模型。" : choice.isPlan
+      ? "仅供本人使用。对话上下文、附件内容和工具结果会发给 OpenAI，消耗套餐额度或积分。"
+      : "同时更新默认 API，定时任务和外部接口也会使用该模型，由供应商单独计费。";
+  }
+  search.oninput = () => {
+    const query = search.value.trim().toLowerCase();
+    for (const choice of choices) choice.row.hidden = !choice.match.includes(query);
+    for (const section of list.querySelectorAll("section")) {
+      section.hidden = !section.querySelector("label:not([hidden])");
+    }
+    empty.hidden = choices.some(choice => !choice.row.hidden);
+    list.scrollTop = 0;
+    update();
+  };
+  list.onchange = update;
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const choice = selected();
+    if (!choice) return;
+    dialog.inert = true;
+    try {
+      const base = choice.isPlan ? "/ui/chatgpt/accounts/" : "/ui/providers/";
+      await api(base + encodeURIComponent(choice.id) + "/activate", {method: "PUT", body: {model: choice.slug}});
+      await loadModel();
+      dialog.close();
+      showProviderList();
+    } catch (e) {
+      error.hidden = false;
+      error.textContent = e.message;
+    } finally {
+      dialog.inert = false;
+    }
+  };
+  search.oninput();
+  dialog.showModal();
+}
+
+$("switch-model").addEventListener("click", openModelPicker);
 
 function editProvider(provider = null) {
   editingProviderId = provider?.id || null;
-  $("provider-form-title").textContent = provider ? "编辑供应商" : "添加供应商";
+  $("provider-form-title").textContent = provider ? "管理 API 供应商" : "添加 API 供应商";
   $("provider-name").value = provider?.name || "";
   $("base-url").value = provider?.base_url || defaultModelBaseUrl;
   providerModels = [...(provider?.models || [])];
@@ -1560,33 +1668,20 @@ function editProvider(provider = null) {
     : "模型服务允许匿名访问时可留空。";
   $("clear-key").checked = false;
   $("clear-key-label").hidden = !provider?.has_api_key;
-  $("provider-list-view").hidden = true;
-  $("model-form").hidden = false;
-  modelError();
-  $("provider-name").focus();
+  $("delete-provider").hidden = !provider;
+  $("delete-provider").onclick = provider ? () => deleteProvider(provider) : null;
+  providerFormError();
+  $("provider-dialog").showModal();
+  $("model-form").querySelector(".provider-body").scrollTop = 0;
 }
 
-async function updateProvider(provider, action) {
-  if (action === "delete") {
-    const remaining = modelConfig.providers.filter((item) => item.id !== provider.id);
-    const next = provider.id === modelConfig.active_provider_id
-      ? (remaining.length ? "删除后将启用“" + remaining[0].name + "”。" : "删除后需要重新添加供应商才能发送任务。")
-      : "";
-    if (!confirm("确定删除供应商“" + provider.name + "”？此操作无法撤销。" + next)) return;
-  }
-  const buttons = $("provider-list").querySelectorAll("button");
-  buttons.forEach((button) => { button.disabled = true; });
-  modelError();
-  try {
-    const path = "/ui/providers/" + encodeURIComponent(provider.id);
-    await api(action === "activate" ? path + "/activate" : path, {
-      method: action === "activate" ? "PUT" : "DELETE",
-    });
-    await loadModel();
-    showProviderList();
-  } catch (error) {
-    modelError(error.message);
-    buttons.forEach((button) => { button.disabled = false; });
+function deleteProvider(provider) {
+  const remaining = modelConfig.providers.filter(item => item.id !== provider.id);
+  const next = provider.id === modelConfig.active_provider_id
+    ? (remaining.length ? "删除后默认 API 将改为“" + remaining[0].name + "”。" : "删除后将没有可用的 API 供应商。")
+    : "";
+  if (confirm("确定删除供应商“" + provider.name + "”？此操作无法撤销。" + next)) {
+    void saveProvider({method: "DELETE"});
   }
 }
 
@@ -1597,13 +1692,10 @@ async function openSettings(onlyIfMissing = false) {
       settingsSession++;
       settingsLoaded = {};
       settingsLoading = {};
+      $("provider-help").open = false;
       selectSettingsTab("providers");
       showProviderList();
       $("model-dialog").showModal();
-      if (!config.configured && !config.chatgpt?.selected && config.providers.length) {
-        const current = config.providers.find((provider) => provider.id === config.active_provider_id);
-        if (current) editProvider(current);
-      }
     }
   } catch (error) {
     notice(error.message);
@@ -1611,7 +1703,9 @@ async function openSettings(onlyIfMissing = false) {
 }
 
 $("add-provider").addEventListener("click", () => editProvider());
-$("cancel-provider").addEventListener("click", showProviderList);
+for (const button of document.querySelectorAll(".provider-dialog .settings-close, .provider-cancel")) {
+  button.addEventListener("click", () => button.closest("dialog").close());
+}
 const settingsForms = {
   capabilities: { id: "capabilities-form", path: "/ui/capabilities" },
   memory: { id: "memory-settings-form", path: "/ui/memory/settings" },
@@ -1674,7 +1768,7 @@ function showFeishuSettings(data) {
     if (binding && (binding.app_id !== data.app_id || !accountSettings.open_ids.includes(binding.open_id))) {
       accountSettings.binding = null;
     }
-    chatgptPanel.render();
+    if ($("plan-card").open) chatgptPanel.render();
   }
   $("feishu-enabled").checked = data.enabled;
   $("feishu-app-id").value = data.app_id;
@@ -1822,6 +1916,7 @@ function showPowerSettings(data) {
 
 async function selectSettingsTab(name, focus = false) {
   activeSettingsTab = name;
+  $("model-dialog").querySelector(".settings-content").scrollTop = 0;
   for (const tab of settingsTabs) {
     const selected = tab === name;
     $("tab-" + tab).setAttribute("aria-selected", String(selected));
@@ -1962,6 +2057,17 @@ $("feishu-settings-form").addEventListener("submit", (event) => {
 });
 let providerModels = [];
 let providerDefaultModel = "";
+let providerProbe = null;
+
+function providerFormError(message = "") {
+  $("provider-form-error").textContent = message;
+  $("provider-form-error").hidden = !message;
+}
+
+$("provider-dialog").addEventListener("close", () => {
+  $("api-key").value = "";
+  providerProbe?.abort();
+});
 
 function renderProviderModels() {
   const list = $("provider-model-list");
@@ -1978,9 +2084,8 @@ function renderProviderModels() {
     radio.name = "default-model";
     radio.checked = id === providerDefaultModel;
     radio.setAttribute("aria-label", `将 ${id} 设为默认模型`);
-    radio.addEventListener("change", () => { providerDefaultModel = id; renderProviderModels(); });
+    radio.addEventListener("change", () => { providerDefaultModel = id; });
     label.append(radio, element("span", id, "provider-model-id"));
-    if (id === providerDefaultModel) label.append(element("span", "默认", "provider-model-default"));
     const test = element("button", "测试");
     test.type = "button";
     test.setAttribute("aria-label", `测试模型 ${id}`);
@@ -2003,19 +2108,23 @@ $("add-model").addEventListener("click", () => {
   if (!providerModels.includes(id)) providerModels.push(id);
   if (!providerDefaultModel) providerDefaultModel = id;
   $("new-model-id").value = "";
-  modelError();
+  providerFormError();
   renderProviderModels();
+  $("provider-model-list").lastElementChild.scrollIntoView({block: "nearest"});
 });
 $("new-model-id").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); $("add-model").click(); }
 });
 async function probeModel(listModels, model = "", button = $("fetch-models")) {
+  providerProbe?.abort();
+  providerProbe = new AbortController();
+  const signal = providerProbe.signal;
   button.disabled = true;
   $("provider-probe-result").textContent = listModels ? "正在获取模型…" : `正在测试 ${model}…`;
-  modelError();
+  providerFormError();
   try {
     const result = await api(listModels ? "/ui/providers/models" : "/ui/providers/test", {
-      method: "POST", timeout: 25000, body: {
+      method: "POST", signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]), body: {
         provider_id: editingProviderId, base_url: $("base-url").value.trim(),
         api_key: $("api-key").value.trim() || ($("clear-key").checked ? "" : null), model,
       },
@@ -2027,38 +2136,45 @@ async function probeModel(listModels, model = "", button = $("fetch-models")) {
       $("provider-probe-result").textContent = `获取到 ${result.models.length} 个模型，请选择默认模型并保存。`;
     } else $("provider-probe-result").textContent = `${model} 连接成功，模型已返回响应。`;
   } catch (error) {
+    if (signal.aborted) return;
     $("provider-probe-result").textContent = "";
-    modelError(error.message);
+    providerFormError(error.message);
   } finally { button.disabled = false; }
 }
 $("fetch-models").addEventListener("click", () => void probeModel(true));
-$("model-form").addEventListener("submit", async (event) => {
+$("model-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  const submit = $("model-form").querySelector("[type=submit]");
-  if (!providerDefaultModel) { modelError("请至少添加一个模型并选择默认模型。"); return; }
-  submit.disabled = true;
-  modelError();
+  if (!providerDefaultModel) { providerFormError("请至少添加一个模型并选择默认模型。"); return; }
+  void saveProvider({
+    method: editingProviderId ? "PUT" : "POST",
+    body: {
+      name: $("provider-name").value.trim(),
+      base_url: $("base-url").value.trim(),
+      model: providerDefaultModel,
+      models: providerModels,
+      api_key: $("api-key").value.trim() || ($("clear-key").checked ? "" : null),
+    },
+  });
+});
+
+async function saveProvider(options) {
+  const dialog = $("provider-dialog");
+  const path = "/ui/providers" + (editingProviderId ? "/" + encodeURIComponent(editingProviderId) : "");
+  providerProbe?.abort();
+  dialog.inert = true;
+  providerFormError();
   try {
-    const path = "/ui/providers" + (editingProviderId ? "/" + encodeURIComponent(editingProviderId) : "");
-    await api(path, {
-      method: editingProviderId ? "PUT" : "POST",
-      body: {
-        name: $("provider-name").value.trim(),
-        base_url: $("base-url").value.trim(),
-        model: providerDefaultModel,
-        models: providerModels,
-        api_key: $("api-key").value.trim() || ($("clear-key").checked ? "" : null),
-      },
-    });
+    await api(path, options);
     await loadModel();
+    dialog.close();
     showProviderList();
     notice();
   } catch (error) {
-    modelError(error.message);
+    providerFormError(error.message);
   } finally {
-    submit.disabled = false;
+    dialog.inert = false;
   }
-});
+}
 
 $("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -2197,8 +2313,8 @@ for (const button of actionButtons) {
 
 $("settings").addEventListener("click", () => void openSettings());
 $("close-settings").addEventListener("click", () => $("model-dialog").close());
+$("plan-card").addEventListener("close", chatgptPanel.cancel);
 $("model-dialog").addEventListener("close", () => {
-  chatgptPanel.cancel();
   settingsSession++;
   $("api-key").value = "";
   $("feishu-app-secret").value = "";

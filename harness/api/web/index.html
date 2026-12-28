@@ -73,7 +73,7 @@
     <section id="scroll" aria-label="任务与运行轨迹" tabindex="0">
       <div id="empty" class="empty">
         <img class="mark hero-mark" src="/ui/logo.svg" width="58" height="58" alt="">
-        <h1>今天想完成什么？</h1>
+        <h1><span>今天想完成什么？</span></h1>
       </div>
       <div id="conversation-loading" class="turn-progress" data-state="loading" role="status" hidden>
         <div class="activity-copy"><strong class="activity-title">正在读取对话</strong></div>
@@ -249,7 +249,7 @@
   </dialog>
   <dialog id="model-dialog" class="settings-dialog" aria-labelledby="model-dialog-title">
     <header class="settings-header">
-      <div><p class="settings-eyebrow">偏好设置</p><h2 id="model-dialog-title">设置</h2></div>
+      <h2 id="model-dialog-title">设置</h2>
       <button id="close-settings" class="settings-close" type="button" aria-label="关闭设置" title="关闭设置">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
       </button>
@@ -257,56 +257,50 @@
     <div class="settings-layout">
       <nav class="settings-nav" role="tablist" aria-label="设置分类">
         <button id="tab-providers" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-providers">
-          <span class="settings-tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/></svg></span><span>模型供应商<small>连接与模型</small></span>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg>模型供应商
         </button>
         <button id="tab-capabilities" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-capabilities" tabindex="-1">
-          <span class="settings-tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 4v6m8 4v6"/></svg></span><span>任务能力<small>工具与操作</small></span>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 4v6m8 4v6"/></svg>任务能力
         </button>
         <button id="tab-memory" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-memory" tabindex="-1">
-          <span class="settings-tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M12 20V4m0 2a3 3 0 0 0-5-1 3 3 0 0 0-2 5 3.5 3.5 0 0 0 1 6 3 3 0 0 0 6 2m0-12a3 3 0 0 1 5-1 3 3 0 0 1 2 5 3.5 3.5 0 0 1-1 6 3 3 0 0 1-6 2"/></svg></span><span>记忆<small>记忆与个性化</small></span>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 20V4m0 2a3 3 0 0 0-5-1 3 3 0 0 0-2 5 3.5 3.5 0 0 0 1 6 3 3 0 0 0 6 2m0-12a3 3 0 0 1 5-1 3 3 0 0 1 2 5 3.5 3.5 0 0 1-1 6 3 3 0 0 1-6 2"/></svg>记忆
         </button>
         <button id="tab-power" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-power" tabindex="-1">
-          <span class="settings-tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M12 3v9m-4.7-6a8 8 0 1 0 9.4 0"/></svg></span><span>后台运行<small>电源与睡眠</small></span>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v9m-4.7-6a8 8 0 1 0 9.4 0"/></svg>后台运行
         </button>
         <button id="tab-feishu" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-feishu" tabindex="-1">
-          <span class="settings-tab-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.7-3.4A7.5 7.5 0 1 1 20 11.5Z"/><path d="M9 11.5h7"/></svg></span><span>飞书 IM<small>机器人连接</small></span>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.7-3.4A7.5 7.5 0 1 1 20 11.5Z"/><path d="M9 11.5h7"/></svg>飞书 IM
         </button>
       </nav>
       <div class="settings-content" tabindex="0" role="region" aria-label="设置内容">
         <section id="panel-providers" class="settings-panel" role="tabpanel" aria-labelledby="tab-providers">
-          <div id="provider-list-view">
-            <div class="settings-panel-header"><div><h3 class="settings-panel-heading">模型供应商</h3><p class="settings-panel-description">为本机对话选择 ChatGPT 套餐或 API 供应商。</p></div><button id="add-provider" class="primary" type="button">添加 API 供应商</button></div>
-            <section class="provider-card" id="plan-card" aria-labelledby="plan-title" hidden>
-              <div class="provider-heading">
-                <span class="provider-name" id="plan-title">ChatGPT 套餐</span>
-                <span class="provider-active" id="plan-badge" hidden>使用中</span>
-                <a class="plan-link" href="https://chatgpt.com/settings/usage" rel="noreferrer" target="_blank">管理用量 ↗</a>
-              </div>
-              <p class="provider-detail">仅供本人使用，无需 API Key。账号标识和令牌保存在本机。启用后，对话上下文、附件内容和工具结果会发给 OpenAI，使用套餐额度或积分。</p>
-              <div id="plan-choices"></div>
-              <div id="plan-actions" class="provider-actions"></div>
-              <div id="plan-feishu" hidden></div>
-              <p id="plan-status" role="status" hidden></p>
-            </section>
-            <p class="settings-note">API 供应商单独计费。飞书默认使用全局 API 模型，可在本人绑定的私聊中用 /model 切换套餐。定时任务和外部接口始终使用 API。</p>
-            <div id="provider-list" aria-live="polite"></div>
+          <div class="model-summary">
+            <span class="model-symbol" aria-hidden="true">
+              <svg class="icon" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7l9-5Zm0 10L3 7m9 5 9-5m-9 5v10"/><path d="m7.5 4.5 9 5"/></svg>
+            </span>
+            <div class="model-summary-text" aria-live="polite">
+              <span>本机默认模型<span id="model-source"></span></span>
+              <strong id="model-name"></strong>
+            </div>
+            <button id="switch-model" type="button" class="primary" aria-haspopup="dialog">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 8h16l-4-4m4 12H4l4 4"/></svg>切换模型
+            </button>
           </div>
-          <form id="model-form" hidden>
-            <div class="settings-panel-header"><div><h3 id="provider-form-title" class="settings-panel-heading">添加供应商</h3><p class="settings-panel-description">填写模型服务的连接信息。</p></div></div>
-            <label for="provider-name">供应商名称</label>
-            <input id="provider-name" required maxlength="256" placeholder="例如 OpenAI、公司内部服务">
-            <label for="base-url">Base URL</label>
-            <input id="base-url" type="url" required maxlength="2048" placeholder="https://api.example.com/v1">
-            <label for="api-key">API Key</label>
-            <input id="api-key" type="password" autocomplete="off" maxlength="8192" aria-describedby="key-hint">
-            <p id="key-hint"></p>
-            <label id="clear-key-label" hidden><input id="clear-key" type="checkbox"> 清除已保存的 API Key</label>
-            <div class="provider-model-header"><div><h4>模型</h4><p>添加此供应商的模型，选择一个作为默认模型。</p></div><button id="fetch-models" type="button">获取模型列表</button></div>
-            <div id="provider-model-list" class="provider-model-list" aria-live="polite"></div>
-            <div class="provider-model-add"><input id="new-model-id" maxlength="256" placeholder="输入模型 ID" aria-label="模型 ID"><button id="add-model" type="button">添加模型</button></div>
-            <p id="provider-probe-result" role="status"></p>
-            <div class="dialog-actions settings-panel-actions"><button id="cancel-provider" type="button">返回</button><button class="primary" type="submit">保存</button></div>
-          </form>
+          <div class="provider-list-heading">
+            <h3>模型供应商</h3>
+            <button id="add-provider" type="button" aria-haspopup="dialog">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>添加 API 供应商
+            </button>
+          </div>
+          <div id="provider-list"></div>
+          <details id="provider-help" class="provider-disclosure">
+            <summary>
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.2"/></svg>
+              使用范围与计费
+            </summary>
+            <p>本机网页和命令行使用上方的默认模型。ChatGPT 套餐消耗个人额度或积分，API 由供应商单独计费。</p>
+            <p>定时任务和外部接口始终使用默认 API。飞书默认使用 API，绑定本人的私聊后可以用 <code>/model</code> 切换。</p>
+          </details>
         </section>
         <section id="panel-capabilities" class="settings-panel" role="tabpanel" aria-labelledby="tab-capabilities" hidden>
           <form id="capabilities-form">
@@ -399,6 +393,98 @@
         <p id="settings-status" role="status" aria-live="polite" hidden></p>
       </div>
     </div>
+  </dialog>
+  <template id="provider-row-template">
+    <button class="provider-row" type="button" aria-haspopup="dialog">
+      <span class="provider-symbol" aria-hidden="true"></span>
+      <span class="provider-text">
+        <span class="provider-heading"><strong class="provider-name"></strong><span class="provider-badge" hidden></span></span>
+        <span class="provider-meta"></span>
+      </span>
+      <span class="provider-manage">管理<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></span>
+    </button>
+  </template>
+  <template id="api-symbol">
+    <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M15 7.5h2M15 16.5h2"/></svg>
+  </template>
+  <template id="chatgpt-symbol">
+    <svg class="icon" viewBox="0 0 24 24">
+      <path id="plan-loop" d="M7.9 14.37V7.2a5.6 5.6 0 0 1 10.5-2.7"/>
+      <use href="#plan-loop" transform="rotate(60 12 12)"/><use href="#plan-loop" transform="rotate(120 12 12)"/>
+      <use href="#plan-loop" transform="rotate(180 12 12)"/><use href="#plan-loop" transform="rotate(240 12 12)"/>
+      <use href="#plan-loop" transform="rotate(300 12 12)"/>
+    </svg>
+  </template>
+  <dialog id="model-picker" class="provider-dialog" aria-labelledby="model-picker-title">
+    <header class="settings-header">
+      <h2 id="model-picker-title">切换模型</h2>
+      <button type="button" class="settings-close" aria-label="关闭模型选择">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <form id="model-picker-form">
+      <label class="model-search">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+        <input id="model-search" type="search" aria-label="搜索模型或供应商" placeholder="搜索模型或供应商" autocomplete="off" autofocus>
+      </label>
+      <div id="model-options"></div>
+      <p id="model-picker-note" role="status"></p>
+      <p id="model-picker-error" class="provider-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="provider-cancel">取消</button>
+        <button type="submit" class="primary" disabled>确认切换</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="plan-card" class="provider-dialog" aria-labelledby="plan-title">
+    <header class="settings-header">
+      <h2 id="plan-title">ChatGPT 套餐</h2>
+      <a class="plan-link" href="https://chatgpt.com/settings/usage" rel="noreferrer" target="_blank">管理用量 ↗</a>
+      <button type="button" class="settings-close" aria-label="关闭套餐管理">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div class="provider-body">
+      <p class="plan-info">仅供本人使用，账号标识和令牌保存在本机。启用后，对话上下文、附件内容和工具结果会发给 OpenAI，消耗套餐额度或积分。</p>
+      <div id="plan-choices"></div>
+      <div id="plan-actions" class="provider-actions"></div>
+      <p id="plan-status" role="status" hidden></p>
+      <details id="plan-account-settings" class="provider-disclosure" hidden>
+        <summary>账号管理</summary>
+        <div id="plan-account-actions" class="provider-actions"></div>
+      </details>
+      <details id="plan-feishu" class="provider-disclosure" hidden></details>
+    </div>
+  </dialog>
+  <dialog id="provider-dialog" class="provider-dialog" aria-labelledby="provider-form-title">
+    <header class="settings-header">
+      <h2 id="provider-form-title">添加 API 供应商</h2>
+      <button type="button" class="settings-close" aria-label="关闭供应商管理">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <form id="model-form">
+      <div class="provider-body">
+        <label for="provider-name">供应商名称</label>
+        <input id="provider-name" required maxlength="256" placeholder="例如 OpenAI、公司内部服务" autofocus>
+        <label for="base-url">Base URL</label>
+        <input id="base-url" type="url" required maxlength="2048" placeholder="https://api.example.com/v1">
+        <label for="api-key">API Key</label>
+        <input id="api-key" type="password" autocomplete="off" maxlength="8192" aria-describedby="key-hint">
+        <p id="key-hint"></p>
+        <label id="clear-key-label" hidden><input id="clear-key" type="checkbox"> 清除已保存的 API Key</label>
+        <div class="provider-model-header"><h3>默认模型</h3><button id="fetch-models" type="button">获取模型列表</button></div>
+        <div id="provider-model-list" class="provider-model-list" aria-live="polite"></div>
+        <div class="provider-model-add"><input id="new-model-id" maxlength="256" placeholder="输入模型 ID" aria-label="模型 ID"><button id="add-model" type="button">添加模型</button></div>
+        <p id="provider-probe-result" role="status"></p>
+      </div>
+      <p id="provider-form-error" class="provider-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="delete-provider" class="danger" hidden>删除供应商</button>
+        <button type="button" class="provider-cancel">取消</button>
+        <button class="primary" type="submit">保存</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="memory-documents" aria-labelledby="memory-documents-title">
     <header class="settings-header">

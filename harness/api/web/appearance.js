@@ -5,6 +5,22 @@
   const canvas = document.getElementById("snow");
   const ctx = canvas.getContext("2d");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  const welcome = document.querySelector("#empty h1");
+  const greetings = [
+    welcome.textContent,
+    "我们从哪儿开始？",
+    "有什么新点子？",
+    "一起理理思路吧",
+    "哪一步需要搭把手？",
+    "想查点什么资料？",
+    "把重复的活交给我",
+    "先写个初稿怎么样？",
+    "想做个小工具吗？",
+    "要一起看看代码吗？",
+  ];
+  let remaining = greetings.slice(1);
+  let direction = -1;
+  let greetingTimer;
   let flakes = [];
   let bank;
   let frame = 0;
@@ -20,6 +36,32 @@
       // Preferences still work for this page when storage is blocked.
     }
   }
+
+  function rotateGreeting() {
+    if (document.hidden || reduced.matches || document.getElementById("task").value ||
+        !document.getElementById("attachment-draft").hidden || document.querySelector("dialog[open]")) return;
+
+    const previous = welcome.lastElementChild;
+    if (!remaining.length) remaining = greetings.slice();
+    const choices = remaining.filter(text => text !== previous.textContent);
+    const next = document.createElement("span");
+    next.textContent = choices[Math.floor(Math.random() * choices.length)];
+    remaining.splice(remaining.indexOf(next.textContent), 1);
+    previous.setAttribute("aria-hidden", "true");
+    welcome.append(next);
+
+    const timing = {duration: 520, easing: "cubic-bezier(.65, 0, .25, 1)"};
+    const center = {transform: "translateY(0)", opacity: 1};
+    const offset = sign => ({transform: `translateY(${sign * 100}%)`, opacity: 0});
+    previous.animate([center, offset(direction)], {...timing, fill: "forwards"}).onfinish = () => previous.remove();
+    next.animate([offset(-direction), center], timing);
+    direction *= -1;
+  }
+
+  new IntersectionObserver(([entry]) => {
+    clearInterval(greetingTimer);
+    if (entry.isIntersecting) greetingTimer = setInterval(rotateGreeting, 5000);
+  }).observe(welcome);
 
   function paint(time) {
     const dark = root.dataset.theme === "dark";
@@ -86,6 +128,8 @@
 
   function setTheme(value) {
     root.dataset.theme = value;
+    const logo = value === "light" ? "/ui/logo-light.svg" : "/ui/logo.svg";
+    for (const mark of document.querySelectorAll("img.mark")) mark.src = logo;
     theme.title = value === "dark" ? "切换到浅色" : "切换到深色";
     theme.setAttribute("aria-label", theme.title);
     refresh();

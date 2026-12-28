@@ -68,6 +68,26 @@ async def test_global_selection_is_authenticated_atomic_and_survives_restart(tmp
         assert ModelConfig(settings).values["model"] == "first"
 
 
+async def test_web_picker_switches_provider_and_model_together(tmp_path):
+    settings = fixture(tmp_path)
+    accounts = Accounts(tmp_path)
+    accounts.select(PROFILE, MODEL["slug"])
+    beta = ModelConfig(settings).providers[1]
+    path = f"/ui/providers/{beta['id']}/activate"
+    app = create_app(settings, local_ui=True)
+    async with CLIENT(transport=httpx.ASGITransport(app=app), base_url=ROOT, headers=LOCAL) as ui:
+        # A stale picker must not replace the personal plan or change the API default.
+        invalid = await ui.put(path, json={"model": "first"})
+        assert invalid.status_code == 422
+        assert accounts.status()["selected"] == {"id": PROFILE, "model": MODEL["slug"]}
+        assert ModelConfig(settings).values["model"] == "first"
+
+        updated = (await ui.put(path, json={"model": "same"})).raise_for_status().json()
+        assert updated["active_provider_id"] == beta["id"]
+        assert updated["chatgpt"]["selected"] is None
+        assert ModelConfig(settings).values == {**beta, "model": "same"}
+
+
 async def test_personal_cli_and_public_runs_are_separate(tmp_path, monkeypatch):
     settings = fixture(tmp_path)
     api_model = FeishuModel()
