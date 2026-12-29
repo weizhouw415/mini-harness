@@ -4,16 +4,31 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 .venv/
+
+# Local settings, credentials and run history
 .env
+.env.*
+*.env
+!/.env.example
+*.log
+*.pid
+*.sqlite3
+*.sqlite3-*
+model.json
+feishu.json
+siwc/
+/data/
+.mini-harness-node-preview/
+.mini-harness.before-node-*/
 .harness/
 .mini-harness/
 .worker/
+.workbuddy/
+
+# Build output and local tools
 /out/
 build/
 dist/
 .DS_Store
-
 node_modules/
 *.tgz
-
-.workbuddy/

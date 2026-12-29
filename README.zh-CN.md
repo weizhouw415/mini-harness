@@ -15,44 +15,36 @@
 
 ## 快速开始
 
-当前为 Node.js + TypeScript 迁移预览版。使用 Node.js 22.16 或更高版本（推荐 24）和 npm，在仓库根目录运行。
+预览版从源码启动。请先安装 Git、Node.js 22.16 或更高版本（推荐 24）和 npm。
+
+> **启动前请注意** · 本机 Worker 以当前用户权限执行 Bash。macOS 和 Windows 默认还会启动桌面控制。请仅在本机使用，想逐条检查命令时选择「完全手动」审批。无桌面模式仍可执行 Bash。
 
 ```bash
+git clone https://github.com/weizhouw415/mini-harness.git
+cd mini-harness
 npm ci
-npx mini-harness
+npm start
 ```
 
-首次安装会自动编译，之后只需第二行。启动、构建和 Worker 均不需要 Python。包尚未发布到公共 npm 仓库，请从源码或本地安装包启动。
+已有源码时，在仓库根目录运行最后两行即可。`npm ci` 会自动编译，之后只需运行 `npm start`。
 
-**旧版仍在运行时**，运行 `npx mini-harness --preview`，打开 [http://127.0.0.1:8010](http://127.0.0.1:8010)。预览默认关闭桌面控制，数据单独存放。正式接管旧数据前请阅读[迁移说明](doc/node.md)。
+**旧版仍在运行时**，请将最后一行换成 `npm start -- --preview`。预览使用单独的数据目录，默认关闭桌面控制。接管旧数据前请阅读[迁移说明](doc/node.md)。
 
-macOS 需要[登录自启](doc/getting-started.md#macos-登录自启)时，从源码目录运行 `npm run deploy:macos`。部署后直接访问本机网页，用 `npm run service:status` 查看服务状态。
+1. 打开终端显示的地址（[默认页面](http://127.0.0.1:8000/)或[预览页面](http://127.0.0.1:8010/)），进入 **设置 → 模型供应商**。
+2. 添加兼容 Chat Completions 的 API 供应商，或点击 **Continue with ChatGPT**，授权后选择模型并点击 **启用套餐**。
+3. 试着发送 **「打开 example.com，截张图发给我。」** 在对话中查看执行的命令和返回的截图。
 
-启动器会启用本机桌面控制和 Bash。在[本地 Web UI](http://127.0.0.1:8000/) 打开「设置 → 模型供应商」。可添加兼容 Chat Completions 的 API 供应商，也可点击 **Continue with ChatGPT**，授权后选模型并点击「启用套餐」。通过 [mini-harness model list](doc/usage.md#全局默认模型) 查看候选，用 `npx mini-harness model set 2` 切换全局默认。个人套餐支持本机网页、本机 CLI 和[已绑定本人身份的飞书私聊](doc/feishu.md#在飞书切换-chatgpt-套餐)。定时任务和对外接口使用 API 配置。参见[两种接口和计费方式的区别](doc/chat-completions-vs-responses.md)。
+个人 ChatGPT 套餐支持本机网页、本机 CLI 和[已绑定本人身份的飞书私聊](doc/feishu.md#在飞书切换-chatgpt-套餐)。定时任务和外部 API 请求使用 API 供应商。详见[切换默认模型](doc/usage.md#全局默认模型)和[两种接口与计费方式的区别](doc/chat-completions-vs-responses.md)。
 
-其他平台的启动步骤、浏览器依赖和 macOS 桌面权限都在部署指南里。 [安装与部署](doc/getting-started.md)
+[安装、浏览器依赖与桌面权限](doc/getting-started.md) · [macOS 登录自启](doc/getting-started.md#macos-登录自启) · [审批模式](doc/usage.md#审批模式)
 
 ## 运行流程
 
-```mermaid
-%%{init: {"flowchart": {"rankSpacing": 30, "nodeSpacing": 24, "padding": 10}}}%%
-flowchart TD
-    accTitle: Mini Harness 任务运行流程
-    accDescr: Agent 接收任务，通过 Bash 工具调度 Worker，根据返回的观察结果继续执行或交付。
-    Entry["Web UI · CLI · 飞书"] <-->|任务 / 回复| Agent["Agent Loop"]
-    Agent -->|调用| Bash["Bash 工具"]
-    Bash -->|审批后调度| Worker["Worker<br/>桌面 / Chromium"]
-    Worker -.->|输出 / 截图| Agent
+![网页、命令行或飞书将任务交给 Agent。Agent 调用 Bash，按审批规则放行后由 Worker 执行。Agent 根据输出和截图继续操作，或回复并交付文件。](doc/assets/workflow.svg)
 
-    classDef entry fill:#f5f3ff,stroke:#a89ae9,color:#30246a
-    classDef agent fill:#5441c5,stroke:#4431aa,color:#ffffff
-    classDef worker fill:#e9fbf4,stroke:#60b69a,color:#175642
-    class Entry,Bash entry
-    class Agent agent
-    class Worker worker
-```
+Agent 用 `harness browser` 操作网页，用 `harness computer` 操作本机桌面。浏览器与 Bash 共用会话工作区。你可以在网页上实时查看 Agent 打开的 Chromium 页面。
 
-Agent 用 `harness browser` 操作网页，用 `harness computer` 操作本机桌面。浏览器与 Bash 共用任务工作区，Web 页面可以查看 Agent 打开的内置浏览器。Agent 可通过 `harness view` 检查产物，通过 `harness register` 交付文件。上下文超出模型窗口时自动压缩历史记录并继续任务，也可用 `harness compact` 主动触发。
+Agent 可以用 `harness view` 检查文件，用 `harness register` 交付文件。长对话会自动压缩历史记录，也可以用 `harness compact` 提前触发。
 
 在对话中说明时间和任务，即可创建定时任务。计划也可以从侧栏和 `mini-harness schedule` 管理。 [定时任务使用说明](doc/usage.md#定时任务)
 
@@ -79,3 +71,5 @@ Markdown 文档记录助手风格和用户画像，SQLite 保存并检索相关�
 | [运行架构](doc/architecture.md) | 单工具架构、模型请求与会话 |
 | [Skills 与记忆](doc/skills-and-memory.md) | 技能复用、Markdown 人格和用户画像、记忆设置与管理命令 |
 | [API 与端到端验收](doc/api-and-testing.md) | 鉴权、Run 与文件接口、测试环境 |
+
+[私密报告安全问题](https://github.com/weizhouw415/mini-harness/security/advisories/new) · [前端第三方依赖与许可](web/third-party.txt)

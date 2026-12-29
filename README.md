@@ -15,42 +15,36 @@
 
 ## Quick Start
 
-This preview uses Node.js 22.16+ (24 recommended) and TypeScript. Run these commands from the repository root.
+Use Node.js 22.16 or later (24 recommended), npm and Git. This preview runs from source.
+
+> **Before you start** · Local workers run Bash with your user permissions. On macOS and Windows, the launcher also enables desktop control. Keep the service local and use manual approval to review each command. Headless mode still runs Bash.
 
 ```bash
+git clone https://github.com/weizhouw415/mini-harness.git
+cd mini-harness
 npm ci
-npx mini-harness
+npm start
 ```
 
-The install step builds the CLI. Subsequent launches need only the second command. The server, workers and npm package run without Python. This preview has not been published to the public registry.
+If you already have a checkout, run the last two commands from its root. `npm ci` builds the CLI. For subsequent launches, use `npm start`.
 
-**If an older instance is running**, use `npx mini-harness --preview` to start an isolated headless instance on port 8010. See the [migration guide in Chinese](doc/node.md) for running an isolated preview and switching over safely.
+**If an older version is running**, use `npm start -- --preview` for the last step. The preview uses a separate data directory and leaves desktop control off. See the [migration guide](doc/node.md) before switching over.
 
-The launcher enables local desktop control and Bash. In the [local Web UI](http://127.0.0.1:8000/), open Settings → Model providers (设置 → 模型供应商). Add a Chat Completions provider or choose **Continue with ChatGPT**, authorize plan usage, pick a model and click 启用套餐. Use [mini-harness model list](doc/usage.md#全局默认模型) to view models and `npx mini-harness model set 2` to switch the global default. Personal plan usage is available for the local UI, local CLI and an [explicitly linked personal Feishu chat](doc/feishu.md#在飞书切换-chatgpt-套餐). Schedules and external API clients keep the API provider. See the [protocol comparison in Chinese](doc/chat-completions-vs-responses.md).
+1. Open the URL printed in your terminal ([default](http://127.0.0.1:8000/) or [preview](http://127.0.0.1:8010/)) and go to **Settings → Model providers** (设置 → 模型供应商).
+2. Add a Chat Completions provider or select **Continue with ChatGPT**, authorize access, choose a model and click **启用套餐** (Enable plan).
+3. Try asking **“Open example.com and send me a screenshot.”** Review the command and the returned image in the conversation.
 
-The setup guide covers browser dependencies, macOS permissions, and setup on Windows, Linux, and Docker. [Installation and deployment](doc/getting-started.md)
+A personal ChatGPT plan works in the local Web UI, the local CLI and an [explicitly linked Feishu chat](doc/feishu.md#在飞书切换-chatgpt-套餐). Scheduled tasks and external API calls use the configured API provider. See [model selection](doc/usage.md#全局默认模型) and [how the two APIs differ](doc/chat-completions-vs-responses.md).
+
+[Installation, browser dependencies and desktop permissions](doc/getting-started.md) · [Approval modes](doc/usage.md#审批模式)
 
 ## Workflow
 
-```mermaid
-%%{init: {"flowchart": {"rankSpacing": 30, "nodeSpacing": 24, "padding": 10}}}%%
-flowchart TD
-    accTitle: Mini Harness task workflow
-    accDescr: The agent sends Bash tool calls to a worker and uses the results to continue or deliver its response.
-    Entry["Web UI · CLI · Feishu"] <-->|Task / response| Agent["Agent Loop"]
-    Agent -->|Tool call| Bash["Bash tool"]
-    Bash -->|Approval and dispatch| Worker["Worker<br/>Desktop / Chromium"]
-    Worker -.->|Output / screenshots| Agent
+![A task goes from the Web UI, CLI or Feishu to the agent. The agent calls Bash and reviews the worker’s output before issuing another command or replying with a file.](doc/assets/workflow.en.svg)
 
-    classDef entry fill:#f5f3ff,stroke:#a89ae9,color:#30246a
-    classDef agent fill:#5441c5,stroke:#4431aa,color:#ffffff
-    classDef worker fill:#e9fbf4,stroke:#60b69a,color:#175642
-    class Entry,Bash entry
-    class Agent agent
-    class Worker worker
-```
+The agent uses `harness browser` for websites and `harness computer` for the local desktop. Browser actions and Bash share a session workspace. You can watch Chromium in the Web UI while the agent works.
 
-The agent uses `harness browser` for websites and `harness computer` for the local desktop. Browser actions and Bash share the run's workspace. The web UI can display the private Chromium page while the agent works. Use `harness view` to inspect artifacts and `harness register` to deliver files. When the context outgrows the model window, earlier history is compacted automatically and the task continues; `harness compact` triggers it manually.
+The agent can inspect a file with `harness view` and make it available for download with `harness register`. Long conversations are compacted automatically. Use `harness compact` to request an earlier checkpoint.
 
 ## Memory
 
@@ -77,3 +71,5 @@ The detailed guides are in Simplified Chinese.
 | [Architecture](doc/architecture.md) | Single-tool design, model requests, and sessions |
 | [Skills and memory](doc/skills-and-memory.md) | Reusing skills, Markdown personas and user profiles, memory settings and commands |
 | [API and end-to-end testing](doc/api-and-testing.md) | Authentication, run and file endpoints, and test setup |
+
+[Report a security issue privately](https://github.com/weizhouw415/mini-harness/security/advisories/new) · [Third-party browser libraries](web/third-party.txt)

@@ -2,6 +2,11 @@
   "name": "mini-harness",
   "version": "0.2.0-alpha.1",
   "description": "Local agent runtime with browser and desktop workers",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/weizhouw415/mini-harness.git"
+  },
+  "bugs": "https://github.com/weizhouw415/mini-harness/issues",
   "type": "module",
   "bin": {
     "mini-harness": "dist/cli.js"
@@ -10,10 +15,11 @@
     "node": ">=22.16"
   },
   "files": [
-    "dist",
-    "web",
+    "dist/*.js",
+    "web/*.{css,html,js,svg,txt}",
     "README.zh-CN.md",
-    "doc"
+    "doc/*.md",
+    "doc/assets/*.svg"
   ],
   "scripts": {
     "build": "tsc && node -e \"require('node:fs').chmodSync('dist/cli.js',0o755)\"",

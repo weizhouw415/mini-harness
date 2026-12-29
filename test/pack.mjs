@@ -26,7 +26,25 @@ try {
     execFileSync(process.execPath, [npm, 'pack', '--pack-destination', root, '--json'], { encoding: 'utf8' }),
   )
   assert(pack.files.some((f) => f.path === 'dist/cli.js' && f.mode & 0o111))
-  assert(!pack.files.some((f) => /\.pyc?$|\.venv|\.sqlite|\.env$/.test(f.path)))
+  const files = new Set(pack.files.map((f) => f.path))
+  for (const path of files) {
+    assert.doesNotMatch(path, /(^|\/)(\.workbuddy|\.venv|siwc)(\/|$)/i)
+    assert.doesNotMatch(path, /\.env($|\.)|\.sqlite|\.(pyc?|log|pid)$|(^|\/)(model|feishu)\.json$/i)
+  }
+  for (const name of ['workflow', 'memory-flow']) {
+    for (const lang of ['', '.en']) {
+      const path = `doc/assets/${name}${lang}.svg`
+      assert(files.has(path), `Missing README image: ${path}`)
+    }
+  }
+  for (const name of [
+    'third-party.txt',
+    'marked-LICENSE.txt',
+    'dompurify-LICENSE.txt',
+    'dompurify-LICENSE-MPL.txt',
+  ]) {
+    assert(files.has('web/' + name), `Missing browser license or notice: ${name}`)
+  }
   console.log('npm pack verified', pack.name, pack.version, pack.entryCount)
   writeFileSync(join(root, 'package.json'), '{"private":true}')
   const npx = join(dirname(npm), 'npx-cli.js')

@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="510" viewBox="0 0 960 510" role="img" aria-labelledby="title desc" xml:lang="en">
+  <title id="title">Mini Harness task workflow</title>
+  <desc id="desc">A task arrives through the Web UI, CLI or Feishu. The agent calls Bash. After approval checks, a worker runs the command and returns output and screenshots. The agent can call Bash again or reply with the finished file.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 17px; text-anchor: middle; fill: #282641 }
+    .page { fill: #fff }
+    .heading { font-size: 21px; font-weight: 650; text-anchor: start }
+    .name { font-size: 20px; font-weight: 600 }
+    .sub { font-size: 16px; fill: #5e6174 }
+    .label { font-size: 16px; font-weight: 600; fill: #5948bb }
+    .result { fill: #176c56 }
+    .start { text-anchor: start }
+    .art { fill: #fff; stroke: #737389; stroke-width: 1.35; stroke-linejoin: round }
+    .shadow { fill: #eeeef8 }
+    .rules { stroke: #b7b8ce; fill: none; stroke-linecap: round }
+    .soft { fill: #eeebff; stroke: none }
+    .mint { fill: #e6f8f1; stroke: none }
+    .purple { fill: #5948bb; stroke: none }
+    .green { fill: #138366; stroke: none }
+    .call, .back { fill: none; stroke: #6550bf; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2 }
+    .back { stroke: #138366 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #eeeeff }
+      .page, .art { fill: #161822 }
+      .sub { fill: #bcbfd4 }
+      .label { fill: #c7baff }
+      .result { fill: #82e6c7 }
+      .art { stroke: #abaec3 }
+      .shadow { fill: #292b38 }
+      .rules { stroke: #696d89 }
+      .soft { fill: #312e50 }
+      .mint { fill: #153833 }
+      .purple { fill: #af9aff }
+      .green { fill: #63d9b0 }
+      .call { stroke: #bcaaff }
+      .back { stroke: #63d9b0 }
+    }
+  </style>
+  <rect class="page" width="960" height="510" rx="14"/>
+  <path class="call" d="M30 34h22" style="stroke-width:4"/>
+  <text class="heading" x="66" y="41">Mini Harness · Task workflow</text>
+
+  <!-- Request -->
+  <rect class="soft" x="30" y="62" width="900" height="58" rx="10"/>
+  <g class="call" transform="translate(51 79)">
+    <path d="M4 2h16q3 0 3 3v10q0 3-3 3H10l-7 5v-5q-2 0-2-3V5q0-3 3-3Z"/>
+    <path d="M7 8h10m-10 5h6"/>
+  </g>
+  <text class="label start" x="89" y="97">Web UI · CLI · Feishu</text>
+  <text class="start" x="323" y="97">“Open example.com and send me a screenshot.”</text>
+  <path class="call" d="M170 122v32m-6-6 6 6 6-6"/>
+
+  <!-- Agent loop -->
+  <g class="art" transform="translate(170 218)">
+    <path class="shadow" d="M-60 2h120v13q0 5-6 8L7 47q-7 4-14 0l-47-24q-6-3-6-8Z"/>
+    <path d="M-55-3-8-27q8-4 16 0L55-3q10 5 0 10L8 31q-8 4-16 0L-55 7q-10-5 0-10Z"/>
+    <path class="shadow" d="M-60-16H60v12q0 5-6 8L7 28q-7 4-14 0L-54 4q-6-3-6-8Z"/>
+    <path d="M-55-21-8-45q8-4 16 0l47 24q10 5 0 10L8 13q-8 4-16 0l-47-24q-10-5 0-10Z"/>
+    <path class="soft" d="m-48-16 48-25 48 25L0 9Z"/>
+    <g transform="matrix(1 .51 -1 .51 0 -16)">
+      <rect x="-21" y="-21" width="42" height="42" rx="11" class="purple"/>
+      <path d="M-10 8v-15L0 2l10-9v7" style="fill:none;stroke:#fff;stroke-width:4.5;stroke-linejoin:round;stroke-linecap:round"/>
+      <circle cx="10" cy="8" r="3" fill="#94f5d4" stroke="none"/>
+    </g>
+    <path class="rules" d="m-48 13 15 8m-15 10 15 8" transform="translate(0 -4)"/>
+    <circle class="green" cx="46" cy="2" r="2.5"/><circle class="purple" cx="46" cy="20" r="2.5"/>
+    <path class="call" d="M-54 34C-94 12-89-26-47-37m-11-4 11 4-6 10M54-36C94-14 89 24 47 35m11 4-11-4 6-10"/>
+  </g>
+  <text class="name" x="170" y="300">Agent loop</text>
+  <text class="sub" x="170" y="328">Choose a command or reply</text>
+
+  <text class="label" x="325" y="203">Tool call</text>
+  <path class="call" d="M266 218h118m-7-7 7 7-7 7"/>
+
+  <!-- Bash and approval -->
+  <g class="art" transform="translate(480 217)">
+    <g transform="matrix(1 .19 0 1 -56 -52)">
+      <rect class="shadow" x="-6" y="5" width="108" height="83" rx="8"/>
+      <rect width="108" height="83" rx="8"/>
+      <path class="rules" d="M0 18H108"/>
+      <circle class="purple" cx="11" cy="9" r="2.5"/>
+      <circle class="soft" cx="20" cy="9" r="2.5"/><circle class="soft" cx="29" cy="9" r="2.5"/>
+      <rect class="soft" x="8" y="26" width="92" height="49" rx="4"/>
+      <path class="call" style="stroke-width:4" d="m21 40 11 10-11 10m20-1h15"/>
+      <path class="rules" d="M42 40h37m-37 8h24"/>
+    </g>
+    <path class="mint" d="M46 4q11 8 24 9-1 32-24 41-23-9-24-41 13-1 24-9Z"/>
+    <path class="back" d="M46 4q11 8 24 9-1 32-24 41-23-9-24-41 13-1 24-9Z"/>
+    <path class="back" style="stroke-width:3.5" d="m36 28 7 7 14-16"/>
+  </g>
+  <text class="name" x="480" y="300">Bash tool</text>
+  <text class="sub" x="480" y="328">Check the approval policy</text>
+
+  <text class="label" x="635" y="203">Dispatch</text>
+  <path class="call" d="M576 218h118m-7-7 7 7-7 7"/>
+
+  <!-- Execution -->
+  <g class="art" transform="translate(790 218)">
+    <g transform="matrix(1 -.18 0 1 -43 -38)">
+      <path class="shadow" d="M46 73h24l3 20 12 5H31l12-5Z"/>
+      <rect x="5" y="3" width="112" height="76" rx="7" class="shadow"/>
+      <rect width="112" height="76" rx="7"/>
+      <rect class="soft" x="7" y="7" width="98" height="55" rx="2"/>
+      <circle class="purple" cx="56" cy="69" r="2.5"/>
+      <path class="call" d="M76 17h19m-19 7h11"/>
+    </g>
+    <g transform="matrix(1 .18 0 1 -74 -38)">
+      <rect x="-4" y="4" width="91" height="72" rx="6" class="shadow"/>
+      <rect width="91" height="72" rx="6"/>
+      <path class="rules" d="M0 15H91M30 8H80"/>
+      <circle class="purple" cx="9" cy="8" r="2"/><circle class="purple" cx="16" cy="8" r="2"/>
+      <rect class="soft" x="7" y="22" width="77" height="43" rx="3"/>
+      <circle class="purple" cx="63" cy="33" r="6"/>
+      <path class="purple" opacity=".45" d="M8 63 33 32l25 31Z"/>
+      <path class="purple" d="M34 63 58 44l25 19Z"/>
+    </g>
+    <path class="green" d="M12 5 53 23 35 28 29 46Z"/>
+    <path class="back" d="M22-4l5-9M32 4l10-4M10-6 7-14"/>
+  </g>
+  <text class="name" x="790" y="300">Worker</text>
+  <text class="sub" x="790" y="328">Run in Chromium or on the desktop</text>
+
+  <!-- Observation and delivery -->
+  <path class="back" d="M790 346v22q0 12-12 12H645M315 380h-93q-12 0-12-12v-22m-6 7 6-7 6 7"/>
+  <text class="result" x="480" y="386">Command output and screenshots</text>
+  <path class="back" d="M130 346v74m-6-7 6 7 6-7"/>
+  <rect class="mint" x="30" y="429" width="900" height="58" rx="10"/>
+  <g class="back" transform="translate(51 446)">
+    <circle cx="12" cy="12" r="11"/>
+    <path d="m6 12 4 4 8-9"/>
+  </g>
+  <text class="label result start" x="89" y="464">Final reply</text>
+  <text class="start" x="323" y="464">“Here’s the screenshot of example.com.”</text>
+  <g class="back" transform="translate(735 446)">
+    <rect x="1" y="2" width="23" height="20" rx="3"/>
+    <circle cx="17" cy="8" r="2"/>
+    <path d="m2 18 7-8 7 8 4-4 4 4"/>
+  </g>
+  <text class="label result start" x="771" y="464">example.png</text>
+</svg>
