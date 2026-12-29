@@ -27,7 +27,7 @@ services:
   cloud-worker: &cloud-worker
     build:
       context: .
-      dockerfile: workers/cloud/Dockerfile
+      dockerfile: docker/worker.Dockerfile
     init: true
     depends_on:
       - server

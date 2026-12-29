@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="harness/api/web/logo-light.svg" width="88" height="88" alt="Mini Harness Logo">
+  <img src="web/logo-light.svg" width="88" height="88" alt="Mini Harness Logo">
 </p>
 <h1 align="center">Mini Harness</h1>
 <p align="center">A lightweight agent runtime with cross-session memory and a single Bash tool for desktop and browser control.</p>

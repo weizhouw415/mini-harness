@@ -25,7 +25,7 @@ import { Agent } from './agent.js'
 import { Feishu } from './feishu.js'
 import { Pool } from './transport.js'
 import { preview } from './jobs.js'
-const web = new URL('../harness/api/web/', import.meta.url)
+const web = new URL('../web/', import.meta.url)
 const assets = new Map(
   readdirSync(web)
     .filter((n) => /\.(html|js|css|svg)$/.test(n))

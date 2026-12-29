@@ -167,7 +167,7 @@ function stage() {
   const version = JSON.parse(read(join(root, 'package.json'))).version
   const release = mkdtempSync(join(folder(join(support, 'releases')), version + '-' + stamp() + '-'))
   console.log('Staging', release)
-  for (const file of ['package.json', 'package-lock.json', 'dist', 'harness/api/web'])
+  for (const file of ['package.json', 'package-lock.json', 'dist', 'web'])
     cpSync(join(root, file), join(release, file), { recursive: true })
   // The build is already complete. No TypeScript or install hooks at login.
   execFileSync(

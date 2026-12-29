@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="harness/api/web/logo-light.svg" width="88" height="88" alt="Mini Harness 标志">
+  <img src="web/logo-light.svg" width="88" height="88" alt="Mini Harness 标志">
 </p>
 <h1 align="center">Mini Harness</h1>
 <p align="center">轻量 Agent 运行时，用一个 Bash 工具操作桌面与浏览器，支持跨会话记忆。</p>

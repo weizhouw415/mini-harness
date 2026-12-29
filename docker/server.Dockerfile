@@ -9,7 +9,7 @@ FROM node:24-bookworm-slim
 WORKDIR /app
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/node_modules ./node_modules
-COPY harness/api/web ./harness/api/web
+COPY web ./web
 COPY package.json ./
 RUN useradd --system --uid 10001 harness \
     && install -d -m 0700 -o harness -g harness /data /skills

@@ -16,3 +16,6 @@ dist
 
 node_modules
 *.tgz
+
+.workbuddy
+**/.workbuddy
