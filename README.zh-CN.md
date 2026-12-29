@@ -72,4 +72,4 @@ Markdown 文档记录助手风格和用户画像，SQLite 保存并检索相关�
 | [Skills 与记忆](doc/skills-and-memory.md) | 技能复用、Markdown 人格和用户画像、记忆设置与管理命令 |
 | [API 与端到端验收](doc/api-and-testing.md) | 鉴权、Run 与文件接口、测试环境 |
 
-[私密报告安全问题](https://github.com/weizhouw415/mini-harness/security/advisories/new) · [前端第三方依赖与许可](web/third-party.txt)
+[MIT 许可证](LICENSE) · [私密报告安全问题](https://github.com/weizhouw415/mini-harness/security/advisories/new) · [前端第三方依赖与许可](web/third-party.txt)

@@ -72,4 +72,4 @@ The detailed guides are in Simplified Chinese.
 | [Skills and memory](doc/skills-and-memory.md) | Reusing skills, Markdown personas and user profiles, memory settings and commands |
 | [API and end-to-end testing](doc/api-and-testing.md) | Authentication, run and file endpoints, and test setup |
 
-[Report a security issue privately](https://github.com/weizhouw415/mini-harness/security/advisories/new) · [Third-party browser libraries](web/third-party.txt)
+[MIT License](LICENSE) · [Report a security issue privately](https://github.com/weizhouw415/mini-harness/security/advisories/new) · [Third-party browser libraries](web/third-party.txt)

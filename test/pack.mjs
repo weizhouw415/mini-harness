@@ -27,6 +27,7 @@ try {
   )
   assert(pack.files.some((f) => f.path === 'dist/cli.js' && f.mode & 0o111))
   const files = new Set(pack.files.map((f) => f.path))
+  assert(files.has('LICENSE'), 'Missing project license')
   for (const path of files) {
     assert.doesNotMatch(path, /(^|\/)(\.workbuddy|\.venv|siwc)(\/|$)/i)
     assert.doesNotMatch(path, /\.env($|\.)|\.sqlite|\.(pyc?|log|pid)$|(^|\/)(model|feishu)\.json$/i)

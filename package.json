@@ -1,6 +1,7 @@
 {
   "name": "mini-harness",
   "version": "0.2.0-alpha.1",
+  "license": "MIT",
   "description": "Local agent runtime with browser and desktop workers",
   "repository": {
     "type": "git",
