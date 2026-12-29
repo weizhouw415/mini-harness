@@ -270,6 +270,8 @@ export function dispatch(call: Row, caps: Row, defaultTarget: string): Row {
   }
 }
 export function approval(event: Row, mode: string, worker: Row) {
+  // These calls are handled by the agent and never sent to the worker's shell or GUI.
+  if (event.internal || event.help) return ''
   if (mode === 'manual') return '请确认本次操作。'
   if (mode === 'allow') return ''
   if (mode === 'legacy')
@@ -279,8 +281,6 @@ export function approval(event: Row, mode: string, worker: Row) {
   if (event.tool !== 'bash')
     return worker.actions?.includes(event.arguments.action) ? '' : 'Worker 未声明支持该操作。'
   const command = event.arguments.command.replace(/\\\n/g, '').replace(/['"\\]/g, '')
-  if (event.internal === 'memory' && ['remember', 'forget'].includes(event.pos[0])) return '请确认记忆变更。'
-  if (event.internal) return ''
   if (!worker.bash || !['cloud-browser', 'macos-desktop', 'windows-desktop'].includes(worker.environment))
     return '未授权终端操作。'
   if (

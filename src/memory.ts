@@ -85,7 +85,7 @@ export class Memory {
       stamp(),
     )
   }
-  remember(input: unknown, run?: string, automatic = false) {
+  remember(input: unknown, run?: string, source: 'explicit' | 'conversation' | 'extraction' = 'explicit') {
     const { session_id, key, content, scope, kind, expected_version } = memory.parse(input)
     const owner = this.owner(session_id)
     check(scope !== 'global' || memorySettings().personal, 'Personal memory is disabled', 403)
@@ -101,7 +101,7 @@ export class Memory {
         key,
       )
       check(expected_version == null || expected_version === previous?.version, 'Memory version changed', 409)
-      if (automatic) {
+      if (source !== 'explicit') {
         check(
           !s.one(
             'SELECT 1 FROM memory_tombstones WHERE scope=? AND scope_id=? AND kind=? AND key_hash=?',
@@ -113,7 +113,8 @@ export class Memory {
           'Memory was forgotten',
           409,
         )
-        check(!previous || previous.content === content, 'Existing memory requires review', 409)
+        if (source === 'extraction')
+          check(!previous || previous.content === content, 'Existing memory requires review', 409)
       }
       if (previous?.content === content) {
         if (run) s.exec('INSERT OR IGNORE INTO memory_evidence VALUES(?,?,?)', previous.id, run, stamp())
@@ -164,7 +165,8 @@ export class Memory {
       return this.search(session_id, '', id)[0]
     })
     const cfg = memorySettings()
-    if (scope === 'global' && cfg.enabled && cfg.automatic && cfg.personal && !automatic) this.refresh(owner)
+    if (scope === 'global' && cfg.enabled && cfg.automatic && cfg.personal && source !== 'extraction')
+      this.refresh(owner)
     return result
   }
   hasFts() {
@@ -563,19 +565,21 @@ export class Memory {
       ).slice(0, 4000)
     )
   }
-  command(run: Row, args: string[]): unknown {
+  command(run: Row, args: string[], approved = false): unknown {
     const [op, key, value] = args,
       sid = run.session_id,
       cfg = memorySettings()
     check(cfg.enabled, 'Memory is disabled', 403)
     if (op === 'remember') {
-      check(/记住|记下来|保存.*记忆|remember|memorize/i.test(run.task), 'Explicit request required')
+      const explicit = approved || /记住|记下来|保存.*记忆|remember|memorize/i.test(run.task)
+      check(explicit || cfg.automatic, 'Explicit request required')
       return this.remember(
         { session_id: sid, key, content: value, scope: cfg.personal ? 'global' : 'session' },
         run.id,
+        explicit ? 'explicit' : 'conversation',
       )
     }
-    if (op === 'forget')
+    if (op === 'forget' && !approved)
       check(/忘记|遗忘|删除.*记忆|forget|delete.*memory/i.test(run.task), 'Explicit request required')
     if (op === 'search') return this.search(sid, key)
     if (op === 'profile') return this.search(sid).filter((i) => i.kind === 'preference')

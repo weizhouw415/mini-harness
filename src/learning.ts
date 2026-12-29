@@ -185,7 +185,7 @@ export class Learning {
         const row = this.memory.remember(
           { ...parsed.data, session_id: r.session_id, scope: cfg.personal ? 'global' : 'session' },
           id,
-          true,
+          'extraction',
         )
         if (m.kind === 'short_term' && parsed.data.expires_in_days)
           this.s.exec(

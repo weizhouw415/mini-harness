@@ -62,7 +62,11 @@ Docker Compose 的 Worker 共用 `/skills` 卷。独立 Worker 可通过 `MINI_W
 
 ### 召回与可选语义检索
 
-任务开始时根据用户请求检索相关记忆，排除已经注入的文档条目。排序考虑文本匹配、记忆类型、新旧程度、近期使用频率及类别多样性。模型需要查看更多信息时，可以在 Bash 中单独执行 `harness memory search QUERY`、`harness memory get ID` 或 `harness memory source ID`。用户明确要求记住或忘记时，模型也可以通过 `harness memory remember KEY VALUE` 和 `harness memory forget ID` 操作。自动提取会在使用 API 模型的 Run 成功结束后读取用户输入，使用配置的模型提出候选，并通过持久化任务队列处理。提取发生在后台，后续会话开始时任务可能还在处理。遗忘请求跳过自动提取。
+任务开始时根据用户请求检索相关记忆，排除已经注入的文档条目。排序考虑文本匹配、记忆类型、新旧程度、近期使用频率及类别多样性。模型需要查看更多信息时，可以在 Bash 中单独执行 `harness memory search QUERY`、`harness memory get ID` 或 `harness memory source ID`。
+
+记忆命令无需审批。打开自动提取后，Agent 可以通过 `harness memory remember KEY VALUE` 保存或更正用户直接表达的长期偏好，无需特意说「记住」。关闭自动提取后，只在用户明确要求时写入。用 `harness memory forget ID` 删除记忆始终需要用户明确要求。已遗忘的条目不会自动写回。
+
+自动提取会在使用 API 模型的 Run 成功结束后读取用户输入，使用配置的模型提出候选，并通过持久化任务队列处理。提取发生在后台，后续会话开始时任务可能还在处理。遗忘请求跳过自动提取。
 
 默认使用本地文本检索。需要语义召回时，在服务进程环境、本地 `HARNESS_DATA_DIR/local.env` 或 Compose 的 `.env` 中同时设置以下前两项并重启。请选用可信的 OpenAI 兼容服务。
 

@@ -1,8 +1,8 @@
-import type { LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk'
+import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk'
 import { z } from 'zod'
 import { atomic, check, readJSON, settings, stamp, uid, type Row } from './runtime.js'
 import { Delivery, apiCode } from './feishu-delivery.js'
-import { approvalCode, states } from './feishu-cards.js'
+import { approvalCode, approvalReceipt, states } from './feishu-cards.js'
 import type { Agent } from './agent.js'
 const configFile = settings('feishu.json')
 const config = z.object({
@@ -87,18 +87,7 @@ export class Feishu {
           await ch.send(msg.senderId, { text: '任务未能提交，请检查当前会话、附件和配置。' }).catch(() => {})
         }
       },
-      cardAction: async (evt) => {
-        const v = evt.action.value as Row
-        if (
-          ch === this.channel &&
-          current.allowed_open_ids.includes(evt.operator.openId) &&
-          v &&
-          typeof v.approved === 'boolean' &&
-          (!v.scope || v.scope === 'once') &&
-          typeof v.call_id === 'string'
-        )
-          await this.approve(evt.operator.openId, v.call_id, v.approved, v.run_id).catch(() => {})
-      },
+      cardAction: (evt) => this.cardAction(ch, evt),
       reconnecting: () => {
         if (this.channel === ch) this.state = 'connecting'
       },
@@ -179,7 +168,24 @@ export class Feishu {
     })
     return state
   }
-  async approve(sender: string, code: string, approved: boolean, runId?: string) {
+  async cardAction(ch: LarkChannel, evt: CardActionEvent) {
+    const v = evt.action.value as Row
+    const sender = evt.operator.openId
+    if (
+      ch !== this.channel ||
+      !this.cfg.allowed_open_ids.includes(sender) ||
+      typeof v?.approved !== 'boolean' ||
+      (v.scope && v.scope !== 'once') ||
+      typeof v.call_id !== 'string' ||
+      typeof v.run_id !== 'string' ||
+      !v.run_id
+    )
+      return
+    await this.approve(sender, v.call_id, v.approved, v.run_id, evt.messageId).catch(() =>
+      console.warn('Feishu approval was not accepted or already handled.'),
+    )
+  }
+  async approve(sender: string, code: string, approved: boolean, runId?: string, messageId?: string) {
     const rows = this.agent.s.all(
       `SELECT r.id,json_extract(r.approval,'$.call_id') AS call_id FROM runs r
        LEFT JOIN feishu_inbox f ON f.run_id=r.id LEFT JOIN schedule_feishu_deliveries d ON d.run_id=r.id
@@ -189,13 +195,23 @@ export class Feishu {
       sender,
       this.cfg.app_id,
     )
-    const matches = rows.filter(
-      (r) =>
-        (!runId || r.id === runId) &&
-        (code === r.call_id || code.toLowerCase() === approvalCode(r.id, r.call_id)),
+    const matches = rows.filter((r) =>
+      runId
+        ? r.id === runId && code === r.call_id
+        : code === r.call_id || code.toLowerCase() === approvalCode(r.id, r.call_id),
     )
     check(matches.length === 1, 'Invalid approval', 409)
     const { id, call_id } = matches[0]
+    // Cards sent by older releases didn't persist the message ID.
+    if (messageId)
+      this.agent.s.exec(
+        'INSERT OR IGNORE INTO feishu_approval_cards(run_id,call_id,app_id,sender,message_id) VALUES(?,?,?,?,?)',
+        id,
+        call_id,
+        this.cfg.app_id,
+        sender,
+        messageId,
+      )
     await this.agent.change(id, 'approve', { call_id, approved })
   }
 
@@ -450,6 +466,27 @@ export class Feishu {
     } else if (finished) this.finish(id)
   }
 
+  // A slow or failed card edit must never hold up the decision or the resumed run.
+  private async updateApproval(ch: LarkChannel, card: Row) {
+    const { run_id, call_id, message_id, approved, attempts } = card
+    const s = this.agent.s
+    try {
+      await ch.updateCard(message_id, approvalReceipt(approved))
+    } catch (err) {
+      if (attempts < 4 && ![230011, 230031, 230110, 404].includes(apiCode(err))) {
+        s.exec(
+          'UPDATE feishu_approval_cards SET attempts=attempts+1,next_retry_at=? WHERE run_id=? AND call_id=?',
+          stamp(new Date(Date.now() + 5000 * 2 ** attempts)),
+          run_id,
+          call_id,
+        )
+        return
+      }
+      console.warn('Feishu approval card could not be updated.')
+    }
+    s.exec('DELETE FROM feishu_approval_cards WHERE run_id=? AND call_id=?', run_id, call_id)
+  }
+
   async deliver() {
     const ch = this.channel
     if (!ch || this.state !== 'connected') return
@@ -469,6 +506,23 @@ export class Feishu {
       app,
     )
     const jobs: Promise<void>[] = []
+    // Decisions can come from a button, a slash command, or the local UI.
+    for (const card of s.all(
+      `SELECT c.*, (SELECT json_extract(e.data,'$.approved') FROM events e
+         WHERE e.run_id=c.run_id AND e.type='approval_decision' AND json_extract(e.data,'$.call_id')=c.call_id
+         ORDER BY e.seq DESC LIMIT 1) approved
+       FROM feishu_approval_cards c JOIN runs r ON r.id=c.run_id
+       WHERE c.app_id=? AND (c.next_retry_at IS NULL OR c.next_retry_at<=?)
+       AND (r.status!='awaiting_approval' OR json_extract(r.approval,'$.call_id')!=c.call_id)`,
+      app,
+      stamp(),
+    )) {
+      const key = 'approval:' + card.message_id
+      if (this.pending.has(key) || !this.cfg.allowed_open_ids.includes(card.sender)) continue
+      const job = this.updateApproval(ch, card).finally(() => this.pending.delete(key))
+      this.pending.set(key, job)
+      jobs.push(job)
+    }
     // Acknowledge queued follow-ups independently of the current run. Users
     // shouldn't have to wait for an upload or approval to see the reaction.
     for (const row of s.all(

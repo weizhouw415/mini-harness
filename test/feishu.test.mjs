@@ -4,13 +4,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { LarkChannel, LoggerLevel } from '@larksuiteoapi/node-sdk'
+import { LarkChannel, LoggerLevel, normalizeCardAction } from '@larksuiteoapi/node-sdk'
 
 const home = mkdtempSync(join(tmpdir(), 'mini-feishu-'))
 after(() => rmSync(home, { recursive: true, force: true }))
 for (const k of Object.keys(process.env)) if (/^HARNESS_|^MINI_/.test(k)) delete process.env[k]
 process.env.MINI_HARNESS_HOME = home
-const { directory, data, atomic, settings, uid } = await import('../dist/runtime.js')
+const { directory, data, atomic, settings, uid, memorySettings } = await import('../dist/runtime.js')
 directory(data)
 const { Store } = await import('../dist/store.js')
 const { Feishu } = await import('../dist/feishu.js')
@@ -39,6 +39,7 @@ function fixture(t) {
     async change(id, op, body) {
       if (op === 'approve') {
         assert.equal(body.call_id, s.run(id).approval.call_id)
+        s.event(id, 'approval_decision', body)
         s.transition(id, 'queued')
       } else if (op === 'cancel') s.transition(id, 'cancelled')
       else assert.fail(op)
@@ -248,16 +249,7 @@ test('retry after attachment send failure reuses uploaded key and stable uuid', 
   assert.equal(sent[0].uuid, key)
   assert.equal(content(sent[1]), 'done')
 })
-test('Feishu through the actual agent, stream parser, Bash worker and SDK preserves delivery order', async (t) => {
-  const {
-    s,
-    agent: { models },
-    feishu,
-    sent,
-    reactions,
-    receive,
-    uploads,
-  } = fixture(t)
+function liveAgent(t, { s, agent: { models }, feishu }) {
   const worker = new Worker(false)
   const remote = {
     id: 'cloud',
@@ -273,6 +265,12 @@ test('Feishu through the actual agent, stream parser, Bash worker and SDK preser
   models.active = 'fixture'
   const runner = (feishu.agent = new Agent(s, models, pool))
   t.after(() => runner.stop())
+  return runner
+}
+test('Feishu through the actual agent, stream parser, Bash worker and SDK preserves delivery order', async (t) => {
+  const f = fixture(t)
+  const { s, feishu, sent, reactions, receive, uploads } = f
+  const runner = liveAgent(t, f)
   const fence = '```'
   const exports = [
     {
@@ -320,6 +318,144 @@ test('Feishu through the actual agent, stream parser, Bash worker and SDK preser
     ['om_e2e', 'r_om_e2e'],
   ])
 })
+test('Feishu memory edits respect memory settings without sending approval cards', async (t) => {
+  const { s, agent, queue, receive, feishu, sent } = fixture(t)
+  const previous = memorySettings()
+  t.after(() => memorySettings(previous))
+  memorySettings({ enabled: true, automatic: false, personal: true })
+  const runner = new Agent(s, agent.models, {})
+  const worker = { id: 'cloud', caps: { environment: 'cloud-browser', bash: true } }
+  async function edit(task, command) {
+    await receive('om_memory_' + queue.length, task)
+    const id = queue.at(-1)
+    s.transition(id, 'running')
+    const call = { name: 'bash', call_id: uid(), arguments: JSON.stringify({ command }) }
+    assert(await runner.processCalls(s.run(id), worker, [call], {}, new AbortController().signal))
+    s.transition(id, 'completed', { output: '完成' })
+    await feishu.deliver()
+    const events = s.events(id)
+    assert(!events.some((e) => e.type === 'approval_requested'))
+    return events.find((e) => e.type === 'tool_result').data.result
+  }
+  const remember = 'harness memory remember "preference.name" "小 测"'
+  assert.equal((await edit('我的昵称是小测', remember)).error, 'Explicit request required')
+  const saved = JSON.parse((await edit('记住我的昵称', remember)).stdout)
+  assert.equal(saved.content, '小 测')
+  memorySettings({ enabled: true, automatic: true, personal: true })
+  const correction = await edit('叫我小测就行', 'harness memory remember preference.name 小测')
+  assert.equal(JSON.parse(correction.stdout).version, 2)
+  const forget = 'harness memory forget ' + saved.id
+  assert.equal((await edit('我的昵称是什么？', forget)).error, 'Explicit request required')
+  assert.equal(JSON.parse((await edit('请忘记我的昵称', forget)).stdout).forgotten, true)
+  assert.equal((await edit('我的昵称是什么？', remember)).error, 'Memory was forgotten')
+  assert.doesNotMatch(JSON.stringify(sent), /等待审批|\/approve|小 测/)
+})
+test('Feishu approval buttons resume once and replace each prompt with its own decision', async (t) => {
+  const f = fixture(t)
+  const { s, feishu, sent, updates, receive } = f
+  const runner = liveAgent(t, f)
+  const calls = ['first', 'second'].map((id) => ({
+    name: 'bash',
+    call_id: id,
+    provider_id: id,
+    arguments: JSON.stringify({ command: 'printf "rm ' + id + '"' }),
+  }))
+  const replies = [
+    { message: { role: 'assistant', content: '' }, calls },
+    { message: { role: 'assistant', content: '完成' }, calls: [] },
+  ]
+  t.mock.method(runner.models, 'complete', async () => replies.shift())
+  await receive('om_buttons')
+  const { run_id } = s.one("SELECT run_id FROM feishu_inbox WHERE message_id='om_buttons'")
+  await runner.active.get(run_id)?.done
+  await feishu.deliver()
+  const click = (index, sender = 'ou_test') => {
+    const evt = normalizeCardAction({
+      context: { open_message_id: 'om_reply_' + sent.length, open_chat_id: 'oc_fixture' },
+      operator: { open_id: sender },
+      action: { tag: 'button', value: elements(sent.at(-1))[index].behaviors[0].value },
+    })
+    return feishu.cardAction(feishu.channel, evt)
+  }
+  assert.equal(s.run(run_id).approval.call_id, 'first')
+  assert(sent[0].body.config.update_multi)
+  await click(1, 'ou_other')
+  assert.equal(s.run(run_id).status, 'awaiting_approval')
+  await click(1)
+  await runner.active.get(run_id)?.done
+  assert.equal(s.run(run_id).approval.call_id, 'second')
+  await click(1)
+  assert.equal(s.run(run_id).approval.call_id, 'second')
+  await feishu.deliver()
+  const secondId = 'om_reply_' + sent.length
+  await click(2)
+  await runner.active.get(run_id)?.done
+  await feishu.deliver()
+  assert.equal(s.run(run_id).status, 'completed')
+  const events = s.events(run_id)
+  assert.deepEqual(
+    events.filter((e) => e.type === 'tool_call').map((e) => e.data.call_id),
+    ['first'],
+  )
+  assert.equal(events.find((e) => e.type === 'tool_result').data.result.stdout, 'rm first')
+  for (const [id, result] of [
+    ['om_reply_1', '已同意'],
+    [secondId, '已拒绝'],
+  ]) {
+    const edits = updates.filter((m) => m.id === id)
+    assert.equal(edits.length, 1)
+    assert(edits[0].card.body.elements[0].content.includes(result))
+    assert.doesNotMatch(JSON.stringify(edits[0]), /button|等待审批|\/approve/)
+  }
+})
+test('an approved old memory card resumes without keywords and retries only the card after reconnect', async (t) => {
+  const f = fixture(t)
+  const { s, feishu, queue, receive, im, connect, updates } = f
+  const previous = memorySettings()
+  t.after(() => memorySettings(previous))
+  memorySettings({ enabled: true, automatic: false, personal: true })
+  await receive('om_pre_upgrade', '小测是你的名字')
+  const [id] = queue
+  const runner = liveAgent(t, f)
+  t.mock.method(runner.models, 'complete', async () => ({
+    message: { role: 'assistant', content: '完成' },
+    calls: [],
+  }))
+  const approval = call('legacy', 'harness memory remember preference.name 小测')
+  const tool = {
+    name: 'bash',
+    call_id: 'legacy',
+    provider_id: 'legacy',
+    arguments: JSON.stringify(approval.arguments),
+  }
+  s.event(id, 'assistant', { message: { role: 'assistant', content: '' }, calls: [tool] })
+  s.event(id, 'approval_requested', approval)
+  s.transition(id, 'awaiting_approval', { approval })
+  await feishu.cardAction(feishu.channel, {
+    messageId: 'om_existing_card',
+    operator: { openId: 'ou_test' },
+    action: { value: { run_id: id, call_id: 'legacy', approved: true } },
+  })
+  await runner.active.get(id)?.done
+  assert.equal(s.run(id).status, 'completed')
+  assert.equal(runner.memory.search(s.run(id).session_id)[0].content, '小测')
+  const patch = im.message.patch
+  im.message.patch = async () => {
+    throw Error('offline')
+  }
+  await feishu.deliver()
+  assert.equal(s.one('SELECT attempts FROM feishu_approval_cards WHERE run_id=?', id).attempts, 1)
+  s.exec('UPDATE feishu_approval_cards SET next_retry_at=NULL WHERE run_id=?', id)
+  im.message.patch = patch
+  const reconnected = connect()
+  await Promise.all([reconnected.deliver(), reconnected.deliver()])
+  assert.deepEqual(
+    updates.map((m) => m.id),
+    ['om_existing_card'],
+  )
+  assert.equal(s.events(id).filter((e) => e.type === 'tool_call').length, 1)
+  assert.equal(s.one('SELECT 1 FROM feishu_approval_cards WHERE run_id=?', id), undefined)
+})
 test('long approvals show the whole command before enabling a decision', async (t) => {
   const { s, queue, receive, feishu, sent } = fixture(t)
   await receive('om_long')
@@ -340,7 +476,7 @@ test('long approvals show the whole command before enabling a decision', async (
   )
 })
 test('approvals scoped to sender and call, queued followup enters new session after /new', async (t) => {
-  const { s, queue, receive, feishu, sent } = fixture(t)
+  const { s, queue, receive, feishu, sent, updates } = fixture(t)
   await receive('om_work')
   const [id] = queue
   s.transition(id, 'awaiting_approval', { approval: call('xyz', 'echo test') })
@@ -353,6 +489,7 @@ test('approvals scoped to sender and call, queued followup enters new session af
   await assert.rejects(feishu.approve('ou_other', code, true))
   await receive('om_ok', '/approve ' + code)
   assert.equal(s.run(id).status, 'queued')
+  assert.match(updates[0].card.body.elements[0].content, /已同意/)
   await assert.rejects(feishu.approve('ou_test', code, true))
   s.transition(id, 'completed', { output: 'done' })
   await feishu.deliver()

@@ -116,7 +116,22 @@ export function approvalCard(part: string, run: Row, last: boolean) {
     : []
   return {
     schema: '2.0',
-    body: { elements: [{ tag: 'markdown', content: part }, ...buttons] },
+    config: { update_multi: true },
+    body: {
+      elements: [
+        { tag: 'markdown', content: last ? part : part.replace(/^\*\*等待审批 · /, '**操作详情 · ') },
+        ...buttons,
+      ],
+    },
+  }
+}
+
+export function approvalReceipt(approved: number | null) {
+  const content = approved == null ? '本次审批已结束' : approved ? '已同意本次操作' : '已拒绝本次操作'
+  return {
+    schema: '2.0',
+    config: { update_multi: true },
+    body: { elements: [{ tag: 'markdown', content: '**' + content + '**' }] },
   }
 }
 

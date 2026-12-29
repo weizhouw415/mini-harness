@@ -225,6 +225,12 @@ CREATE TABLE IF NOT EXISTS feishu_inbox (
 );
 CREATE INDEX IF NOT EXISTS feishu_inbox_sender ON feishu_inbox(app_id, sender);
 CREATE INDEX IF NOT EXISTS feishu_inbox_pending ON feishu_inbox(app_id, sender) WHERE finished = 0;
+CREATE TABLE IF NOT EXISTS feishu_approval_cards (
+    run_id TEXT NOT NULL REFERENCES runs(id), call_id TEXT NOT NULL,
+    app_id TEXT NOT NULL, sender TEXT NOT NULL, message_id TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT,
+    PRIMARY KEY(run_id, call_id)
+);
 CREATE TABLE IF NOT EXISTS feishu_active_sessions (
     app_id TEXT NOT NULL,
     sender TEXT NOT NULL,

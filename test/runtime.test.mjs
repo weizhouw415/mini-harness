@@ -330,6 +330,29 @@ test('schedules, tool rejection, cancellation and CLI', async (t) => {
   assert.equal((await once(cli, 'exit'))[0], 0, out)
   assert.equal(JSON.parse(out).status, 'completed')
 })
+test('standalone internal commands skip approval in every mode, worker actions keep their policy', () => {
+  const worker = { desktop: true, environment: 'macos-desktop', bash: true, actions: ['click'] }
+  const parse = (command) =>
+    dispatch({ name: 'bash', arguments: JSON.stringify({ command }) }, { computer_use: true }, 'desktop')
+  for (const command of [
+    'harness memory remember "preference.name" "测试 名称"',
+    'harness memory forget 123',
+    'harness memory search "rm -rf"',
+    'harness task kill 123',
+    'harness schedule create --name test --task "git reset" --every 1h',
+    'harness compact',
+    'harness --help',
+  ]) {
+    const event = parse(command)
+    for (const mode of ['auto', 'manual', 'legacy', 'allow'])
+      assert.equal(approval(event, mode, worker), '', mode + ' ' + command)
+  }
+  assert.throws(() => parse('harness memory profile && rm -rf files'))
+  assert.throws(() => parse('harness memory remember name "$(whoami)"'))
+  assert(approval(parse('harness register report.txt && rm report.txt'), 'auto', worker))
+  assert(approval(parse('harness computer click 10 20'), 'manual', worker))
+  assert(approval(parse('printf ok'), 'legacy', worker))
+})
 test('workspace names, command rules and timezone preview', () => {
   for (const path of ['../x', 'x/../x', '/etc/passwd', 'foo\\bar', 'a//b', 'CON', 'a/..'])
     assert.throws(() => safePath(path))

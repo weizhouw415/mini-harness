@@ -55,14 +55,24 @@ export class Delivery {
         : markdown
           ? markdownCard(part)
           : undefined
+      let cardId: string | undefined
       if (content) {
         try {
-          await this.send(partKey, 'interactive', content)
+          cardId = await this.send(partKey, 'interactive', content)
         } catch (e) {
           if (![230099, 230001, 230002].includes(apiCode(e))) throw e
           await this.send(partKey, 'text', { text: part })
         }
       } else await this.send(partKey, 'text', { text: part })
+      if (cardId && approvalRun && index === parts.length - 1)
+        this.s.exec(
+          'INSERT OR REPLACE INTO feishu_approval_cards(run_id,call_id,app_id,sender,message_id) VALUES(?,?,?,?,?)',
+          run_id,
+          approvalRun.approval.call_id,
+          this.item.app_id,
+          this.item.sender,
+          cardId,
+        )
       if (scheduled)
         this.s.exec(
           'INSERT OR REPLACE INTO schedule_feishu_messages(run_id,message_key,sent_at) VALUES(?,?,?)',
