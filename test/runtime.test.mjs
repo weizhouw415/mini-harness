@@ -434,6 +434,60 @@ test(
 )
 
 test(
+  'real Chromium auto-saves power settings and keeps the current draft across service restart',
+  {
+    skip:
+      !process.execve ||
+      (process.env.MINI_TEST_BROWSER !== '1' &&
+        !['test:all', 'test:browser'].includes(process.env.npm_lifecycle_event)),
+  },
+  async (t) => {
+    const model = await mock(t)
+    const { origin, req } = await boot(t, temporary(t), model.env)
+    const browser = await launch()
+    t.after(() => browser.close())
+    const page = await browser.newPage()
+    page.setDefaultTimeout(10000)
+    await page.goto(origin)
+    await page.locator('#task').fill('未发送的草稿')
+    await page.locator('#settings').click()
+    await page.getByRole('tab', { name: '后台运行' }).click()
+    assert.equal(await page.locator('#panel-power').getByText('保存更改').count(), 0)
+    const power = () => req('/ui/power', 'GET', null, 'ui')
+    const { supported } = await power()
+    const toggle = page.locator('#keep-awake')
+    if (supported) {
+      await toggle.click()
+      await wait(async () => (await toggle.isEnabled()) && (await power()).active)
+      await page.route('**/ui/power', (route) => route.fulfill({ status: 500 }), { times: 1 })
+      await toggle.click()
+      await page.getByText(/自动睡眠设置保存失败/).waitFor()
+      assert(await toggle.isChecked())
+    }
+    const restart = page.getByRole('button', { name: '重启服务' })
+    let requests = 0
+    page.on('request', (r) => {
+      if (r.url().endsWith('/ui/service/restart')) requests++
+    })
+    page.once('dialog', (d) => d.dismiss())
+    await restart.click()
+    assert.equal(requests, 0)
+    page.once('dialog', (d) => d.accept())
+    await restart.click()
+    await page.getByText(/服务已重启/).waitFor({ timeout: 20000 })
+    assert.equal(requests, 1)
+    assert(await restart.isEnabled())
+    if (supported) {
+      assert((await power()).active)
+      await toggle.click()
+      await wait(async () => (await toggle.isEnabled()) && !(await power()).enabled)
+      assert.equal((await power()).active, false)
+    }
+    await page.locator('#close-settings').click()
+    assert.equal(await page.locator('#task').inputValue(), '未发送的草稿')
+  },
+)
+test(
   'real Chromium offline video and macOS multipage PDF previews without optional binaries',
   {
     skip:
@@ -525,6 +579,35 @@ test('automatic extraction is scoped, forget redacts Markdown and stops automati
   await awaitRun(last.id)
   await delay(1300)
   assert.equal(model.requests.length, before + 1)
+})
+test('local UI restart protects pending work and returns with the same port and data', async (t) => {
+  const model = await mock(t)
+  const { req, awaitRun } = await boot(t, temporary(t), model.env)
+  const service = () => req('/ui/service', 'GET', null, 'ui')
+  const path = '/ui/service/restart'
+  const before = await service()
+  await req(path, 'POST', null, 'api', 403)
+  await req(path, 'POST', null, 'ui', 403, { 'X-Forwarded-For': '127.0.0.1' })
+  if (!process.execve) {
+    assert.equal(before.can_restart, false)
+    await req(path, 'POST', null, 'ui', 409)
+    return
+  }
+  assert.equal(before.can_restart, true)
+  model.replies.push({ command: 'echo pending' })
+  const run = await req('/v1/runs', 'POST', { task: 'wait for approval', approval_mode: 'manual' })
+  await awaitRun(run.id, 'awaiting_approval')
+  await req(path, 'POST', null, 'ui', 409)
+  assert.deepEqual(await service(), before)
+  await req('/v1/runs/' + run.id + '/cancel', 'POST')
+  const accepted = await req(path, 'POST', null, 'ui', 202)
+  assert.equal(accepted.instance_id, before.instance_id)
+  await wait(async () => {
+    const current = await service().catch(() => null)
+    return current?.can_restart && current.instance_id !== before.instance_id
+  })
+  assert.equal((await req('/v1/workers')).filter((w) => w.connected).length, 3)
+  assert.equal((await req('/v1/runs/' + run.id)).status, 'cancelled')
 })
 test('live instance protection and persistent approval across restarts', async (t) => {
   const home = temporary(t),

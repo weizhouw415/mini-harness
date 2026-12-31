@@ -88,6 +88,8 @@ async function start() {
   check(Number.isInteger(port) && port >= 0 && port <= 65535, 'Invalid port')
   const unlock = lock()
   process.once('exit', unlock)
+  // Snapshot the launch environment before credentials() loads settings from local.env.
+  const restartEnv = local && process.execve && !process.connected ? { ...process.env } : undefined
   const stop = shutdown(),
     children: ChildProcess[] = []
   let server: Awaited<ReturnType<typeof import('./server.js').serve>> | undefined
@@ -157,6 +159,7 @@ async function start() {
       }
     }
     if (stop.signal.aborted) return
+    if (restartEnv) server.enableRestart(() => stop.abort('restart'))
     console.log(
       'Mini Harness ready at http://' +
         host +
@@ -179,6 +182,12 @@ async function start() {
       unlock()
       process.off('exit', unlock)
     }
+  }
+  if (stop.signal.reason === 'restart' && restartEnv && process.execve) {
+    // Replace this process so launchd and foreground terminals keep supervising it.
+    const argv = [process.execPath, ...process.execArgv, ...process.argv.slice(1)]
+    if (port === 0) argv.push('--port', String(server.port))
+    process.execve(process.execPath, argv, restartEnv)
   }
 }
 async function client() {

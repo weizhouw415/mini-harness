@@ -4,7 +4,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { LarkChannel, LoggerLevel, normalizeCardAction } from '@larksuiteoapi/node-sdk'
+import {
+  defaultHttpInstance,
+  LarkChannel,
+  LoggerLevel,
+  normalizeCardAction,
+  WSClient,
+} from '@larksuiteoapi/node-sdk'
 
 const home = mkdtempSync(join(tmpdir(), 'mini-feishu-'))
 after(() => rmSync(home, { recursive: true, force: true }))
@@ -80,6 +86,144 @@ const elements = (m) => m.body.body.elements
 const content = (m) => elements(m)[0].content
 const call = (call_id, command) => ({ call_id, tool: 'bash', arguments: { command } })
 const assistant = (text) => ({ message: { content: text, reasoning_content: 'PRIVATE' }, calls: [{}] })
+
+// Run the SDK's token, bot identity, handshake and event handlers without contacting Feishu.
+function connection(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  const feishu = new Feishu({ models: { accounts: { status: () => ({ feishu: {} }) } } })
+  feishu.cfg = {
+    enabled: true,
+    app_id: 'cli_' + uid().slice(0, 16),
+    app_secret: 'test-secret',
+    allowed_open_ids: ['ou_test'],
+  }
+  t.after(() => feishu.close())
+  const token = t.mock.method(defaultHttpInstance, 'post', async () => ({
+    tenant_access_token: 'test-token',
+    expire: 7200,
+  }))
+  const request = t.mock.method(defaultHttpInstance, 'request', async () => ({ bot: { open_id: 'ou_bot' } }))
+  const start = t.mock.method(WSClient.prototype, 'start', function () {
+    this.onReady()
+  })
+  const tick = async (ms = 0) => {
+    t.mock.timers.tick(ms)
+    await new Promise(setImmediate)
+  }
+  return { feishu, token, request, start, tick }
+}
+
+test('Feishu retries startup DNS failures with bounded backoff then leaves reconnects to the SDK', async (t) => {
+  const { feishu, token, request, start, tick } = connection(t)
+  const delays = [5, 10, 20, 40, 60, 60]
+  for (const i of delays.keys()) {
+    token.mock.mockImplementationOnce(async () => {
+      throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' })
+    }, i)
+  }
+  await feishu.connect()
+  await tick()
+  for (const [i, seconds] of delays.entries()) {
+    assert.equal(feishu.status().status, 'error')
+    assert.equal(feishu.status().error, `飞书域名解析失败，${seconds} 秒后自动重试。`)
+    await tick(seconds * 1000 - 1)
+    assert.equal(token.mock.callCount(), i + 1)
+    await tick(1)
+  }
+  assert.equal(feishu.status().status, 'connected')
+  assert.equal(feishu.status().error, '')
+  assert.equal(start.mock.callCount(), 1)
+  assert.ok(token.mock.calls[0].arguments[2].signal instanceof AbortSignal)
+  assert.ok(request.mock.calls[0].arguments[0].signal instanceof AbortSignal)
+  const ch = feishu.channel
+  ch.rawWsClient.onReconnecting()
+  await tick(120000)
+  assert.equal(feishu.status().status, 'connecting')
+  assert.equal(start.mock.callCount(), 1)
+  ch.rawWsClient.onReconnected()
+  assert.equal(feishu.status().status, 'connected')
+  await ch.rawClient.request({ url: '/test', method: 'GET' })
+  assert.equal(request.mock.calls.at(-1).arguments[0].signal, undefined)
+})
+
+test('Feishu closes a timed-out handshake before retrying and ignores stale events', async (t) => {
+  const { feishu, start, tick } = connection(t)
+  start.mock.mockImplementationOnce(() => {})
+  await feishu.connect()
+  await tick()
+  const ws = feishu.channel.rawWsClient
+  const close = t.mock.method(ws, 'close')
+  await tick(15000)
+  assert.equal(feishu.status().status, 'error')
+  assert.equal(close.mock.callCount(), 1)
+  assert.deepEqual(close.mock.calls[0].arguments, [{ force: true }])
+  await tick(5000)
+  assert.equal(start.mock.callCount(), 2)
+  ws.onReconnecting()
+  assert.equal(feishu.status().status, 'connected')
+  assert.notEqual(feishu.channel.rawWsClient, ws)
+})
+
+test('Feishu stops on permission denial and an explicit save retries immediately', async (t) => {
+  const { feishu, request, start, tick } = connection(t)
+  request.mock.mockImplementationOnce(async () => {
+    throw Object.assign(new Error('forbidden'), { response: { status: 403 } })
+  })
+  await feishu.connect()
+  await tick()
+  await tick(120000)
+  assert.equal(feishu.status().status, 'error')
+  assert.match(feishu.status().error, /权限/)
+  assert.equal(request.mock.callCount(), 1)
+  await feishu.save(feishu.cfg)
+  await tick()
+  assert.equal(feishu.status().status, 'connected')
+  assert.equal(start.mock.callCount(), 1)
+})
+
+test('Feishu cancels scheduled retries on save, disable and shutdown', async (t) => {
+  const { feishu, token, tick } = connection(t)
+  token.mock.mockImplementation(async () => {
+    throw new Error('offline')
+  })
+  await feishu.connect()
+  await tick()
+  await tick(2000)
+  await feishu.save(feishu.cfg)
+  await tick()
+  assert.equal(token.mock.callCount(), 2)
+  await tick(3000)
+  assert.equal(token.mock.callCount(), 2)
+  await feishu.save({ ...feishu.cfg, enabled: false })
+  await tick(120000)
+  assert.equal(token.mock.callCount(), 2)
+  assert.equal(feishu.status().status, 'disabled')
+  assert.equal(feishu.status().error, '')
+  await feishu.save({ ...feishu.cfg, enabled: true })
+  await tick()
+  await feishu.close()
+  await tick(120000)
+  assert.equal(token.mock.callCount(), 3)
+  assert.equal(feishu.status().status, 'disabled')
+})
+
+test('Feishu aborts a superseded startup request and ignores its late failure', async (t) => {
+  const { feishu, token, start, tick } = connection(t)
+  const pending = Promise.withResolvers()
+  token.mock.mockImplementationOnce(() => pending.promise)
+  await feishu.connect()
+  await tick()
+  const signal = token.mock.calls[0].arguments[2].signal
+  await feishu.save({ ...feishu.cfg, app_id: 'cli_' + uid().slice(0, 16) })
+  await tick()
+  assert.equal(signal.aborted, true)
+  pending.reject(new Error('old connection'))
+  await tick()
+  await tick(120000)
+  assert.equal(token.mock.callCount(), 2)
+  assert.equal(start.mock.callCount(), 1)
+  assert.equal(feishu.status().status, 'connected')
+})
 
 test('Feishu inbox, typing, message attachment, original reply target, dedup and delivery', async (t) => {
   const { s, queue, feishu, sent, receive, reactions, uploads, downloads } = fixture(t)

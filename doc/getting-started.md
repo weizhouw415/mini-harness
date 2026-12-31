@@ -25,7 +25,7 @@ npm run service:status
 登录图形桌面时，launchd 从 `~/Library/LaunchAgents/local.mini-harness.plist` 直接启动已部署的 Node 程序，监听 [127.0.0.1:8000](http://127.0.0.1:8000/)。启动无需下载依赖。异常退出后由 launchd 重试。桌面控制依赖已登录的图形会话。若系统要求，为新的 Node 进程授予相应桌面权限。
 
 - 更新源码后运行 `npm run deploy:macos`，有依赖变动时先运行 `npm ci`。
-- 仅重启当前已部署的版本用 `npm run service:restart`。编辑源码或重新编译不会直接修改运行中的版本。
+- 仅重启当前已部署的版本，可在「设置 → 后台运行」点击「重启服务」，也可运行 `npm run service:restart`。编辑源码或重新编译不会直接修改运行中的版本。
 - 用 `npm run service:status` 检查进程、API、四个 Worker 和飞书连接。日志位于 `~/Library/Logs/mini-harness/local.log` 和 `local.error.log`。
 - 服务已运行时直接打开网页。需要同时试用源码可运行 `npx mini-harness --preview`，使用独立的 8010 端口和数据目录。
 
@@ -91,5 +91,7 @@ API 默认只监听宿主机的 `127.0.0.1:8000`。可在 `compose.env` 中设�
 默认的桌面和浏览器工作区分别位于 `~/.mini-harness/workspaces/` 和 `~/.mini-harness/browser-workspaces/`，可用 `MINI_WORKER_WORKSPACE_ROOT` 覆盖。使用独立的 `HARNESS_DATA_DIR` 时，Node 版默认把工作区放在该目录下。旧版自定义部署请核对工作区路径。
 
 ## 更新与重启
+
+在 macOS 和 Linux 上用 `npm start` 或 `mini-harness local` 启动后，可以在本机网页的「设置 → 后台运行」点击「重启服务」。确认后，Mini Harness 和本机 Worker 会一起重启，页面自动重连并保留输入框中的草稿。有排队、运行中、待审批的任务或正在运行的非常驻后台任务时，服务会拒绝重启。
 
 更新代码后需重启服务和 Worker 才会加载新版本。先处理正在运行、等待审批或暂停的任务，因为重启 Worker 会中断正在执行的操作，原 Run 可能无法恢复；会话工作区文件会保留。服务端与 Worker 均需更新以支持会话工作区。

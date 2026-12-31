@@ -17,6 +17,7 @@ import {
   memorySettings,
   Problem,
   settings,
+  uid,
   type Row,
 } from './runtime.js'
 import { finalStates, Store } from './store.js'
@@ -215,6 +216,23 @@ export async function serve(
     if (enabled) atomic(powerFile, '')
     else if (existsSync(powerFile)) unlinkSync(powerFile)
     return c.json(power(enabled))
+  })
+  const instanceId = uid()
+  let restart: (() => void) | undefined
+  app.get('/ui/service', (c) => c.json({ instance_id: instanceId, can_restart: !!restart }))
+  app.post('/ui/service/restart', (c) => {
+    check(restart, '当前启动方式不支持从网页重启服务。', 409)
+    check(
+      !s.one("SELECT 1 FROM runs WHERE status IN ('queued','running','awaiting_approval') LIMIT 1") &&
+        !s.one("SELECT 1 FROM background_tasks WHERE status='running' AND is_daemon=0 LIMIT 1"),
+      '还有任务在排队、运行或等待审批，请先处理这些任务再重启。',
+      409,
+    )
+    // Stop accepting work now, but let the response reach the browser before shutdown.
+    ready = false
+    clearInterval(timer)
+    c.env.outgoing.once('close', restart)
+    return c.json({ instance_id: instanceId }, 202)
   })
   app.post('/ui/chatgpt/login', async (c) => c.json(await accounts.start((await json(c)).profile)))
   app.on(['GET', 'DELETE'], '/ui/chatgpt/login/:ticket', (c) => {
@@ -519,6 +537,9 @@ export async function serve(
   return {
     port: address.port,
     pool,
+    enableRestart(request: () => void) {
+      restart = request
+    },
     async close() {
       clearInterval(timer)
       power(false)

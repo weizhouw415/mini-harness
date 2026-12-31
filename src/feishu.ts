@@ -1,10 +1,20 @@
-import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk'
+import type {
+  CardActionEvent,
+  HttpInstance,
+  HttpRequestOptions,
+  LarkChannel,
+  NormalizedMessage,
+} from '@larksuiteoapi/node-sdk'
+import timers from 'node:timers/promises'
 import { z } from 'zod'
 import { atomic, check, readJSON, settings, stamp, uid, type Row } from './runtime.js'
 import { Delivery, apiCode } from './feishu-delivery.js'
 import { approvalCode, approvalReceipt, states } from './feishu-cards.js'
 import type { Agent } from './agent.js'
 const configFile = settings('feishu.json')
+// The SDK can log whole HTTP errors (including request credentials) even at level fatal.
+const quiet = () => {}
+const logger = { error: quiet, warn: quiet, info: quiet, debug: quiet, trace: quiet }
 const config = z.object({
   enabled: z.boolean(),
   app_id: z.string().regex(/^(cli_[\w-]+)?$/),
@@ -18,9 +28,17 @@ export class Feishu {
   registration?: Row
   registrationAbort?: AbortController
   private pending = new Map<string, Promise<void>>()
+  private connection?: AbortController
+  private retry?: { at: number; reason: string }
   constructor(public agent: Agent) {}
   status() {
     const { enabled, app_id, app_secret, allowed_open_ids } = this.cfg
+    const retry = this.retry
+    let error = this.state === 'error' ? '飞书连接异常，请检查应用配置和权限。' : ''
+    if (retry) {
+      const seconds = Math.max(1, Math.ceil((retry.at - Date.now()) / 1000))
+      error = `${retry.reason}，${seconds} 秒后自动重试。`
+    }
     return {
       enabled,
       app_id,
@@ -29,7 +47,7 @@ export class Feishu {
       approval_mode: 'auto',
       approval_buttons: true,
       status: this.state,
-      error: this.state === 'error' ? '飞书连接异常，请检查应用配置。' : '',
+      error,
     }
   }
   async save(value: unknown) {
@@ -51,30 +69,90 @@ export class Feishu {
     await this.connect()
     return this.status()
   }
-  async close() {
-    this.registrationAbort?.abort()
+  private detach() {
+    this.connection?.abort()
+    this.retry = undefined
     const old = this.channel
     this.channel = undefined
+    this.state = 'disabled'
+    return old
+  }
+  async close() {
+    this.registrationAbort?.abort()
+    const old = this.detach()
     await Promise.allSettled(this.pending.values())
     await old?.disconnect().catch(() => {})
   }
   async connect() {
-    const old = this.channel
-    this.channel = undefined
+    const old = this.detach()
+    const { signal } = (this.connection = new AbortController())
+    if (this.cfg.enabled) this.state = 'connecting'
     await old?.disconnect().catch(() => {})
-    this.state = 'disabled'
+    if (signal.aborted || !this.cfg.enabled) return
+    void this.connectUntilReady(signal).catch(() => {
+      if (!signal.aborted) this.state = 'error'
+    })
+  }
+  private async connectUntilReady(signal: AbortSignal) {
     const current = this.cfg
-    if (!current.enabled) return
-    this.state = 'connecting'
-    const { LarkChannel, LoggerLevel } = await import('@larksuiteoapi/node-sdk')
-    if (current !== this.cfg) return
-    const ch = (this.channel = new LarkChannel({
-      appId: current.app_id,
-      appSecret: current.app_secret,
-      source: 'mini-harness',
-      loggerLevel: LoggerLevel.fatal,
-      policy: { dmMode: 'allowlist', dmAllowlist: current.allowed_open_ids, groupAllowlist: [] },
-    }))
+    const { LarkChannel, defaultHttpInstance } = await import('@larksuiteoapi/node-sdk')
+    // The SDK's default Axios interceptor returns the body, as expected by HttpInstance.
+    const http = defaultHttpInstance as HttpInstance
+    // Once the first handshake succeeds the SDK owns subsequent reconnects.
+    for (let seconds = 5; !signal.aborted; seconds = Math.min(60, seconds * 2)) {
+      this.retry = undefined
+      this.state = 'connecting'
+      // Bound token and bot identity requests without limiting later file transfers.
+      let startup: AbortSignal | undefined = AbortSignal.any([signal, AbortSignal.timeout(30000)])
+      const options = <D>(opts?: HttpRequestOptions<D>) => ({ signal: startup, ...opts })
+      const ch = (this.channel = new LarkChannel({
+        appId: current.app_id,
+        appSecret: current.app_secret,
+        source: 'mini-harness',
+        logger,
+        httpInstance: {
+          ...http,
+          post: (url, data, opts) => http.post(url, data, options(opts)),
+          request: (opts) => http.request(options(opts)),
+        },
+        handshakeTimeoutMs: 10000,
+        policy: { dmMode: 'allowlist', dmAllowlist: current.allowed_open_ids, groupAllowlist: [] },
+      }))
+      this.listen(ch)
+      // Until connect() resolves, SDK disconnect() does not stop a pending WebSocket.
+      const cancel = () => ch.rawWsClient?.close({ force: true })
+      signal.addEventListener('abort', cancel, { once: true })
+      try {
+        await ch.connect()
+        startup = undefined
+        if (signal.aborted) await ch.disconnect()
+        else {
+          this.state = 'connected'
+          if (seconds > 5) console.info('Feishu connected after retry')
+        }
+        return
+      } catch (err) {
+        if (signal.aborted) return
+        this.channel = undefined
+        this.state = 'error'
+        cancel()
+        const code = apiCode(err)
+        if (['permission_denied', 'format_error', 'target_revoked'].includes(code)) {
+          console.warn('Feishu connection rejected, check app configuration and permissions')
+          return
+        }
+        const dns = ['ENOTFOUND', 'EAI_AGAIN'].includes(apiCode((err as Row)?.cause) ?? code)
+        const reason = dns ? '飞书域名解析失败' : '暂时无法连接飞书'
+        this.retry = { at: Date.now() + seconds * 1000, reason }
+        if (seconds === 5) console.warn(reason + '，将自动重试。')
+      } finally {
+        signal.removeEventListener('abort', cancel)
+      }
+      await timers.setTimeout(seconds * 1000, undefined, { signal, ref: false })
+    }
+  }
+  private listen(ch: LarkChannel) {
+    const current = this.cfg
     ch.on({
       message: async (msg) => {
         if (ch !== this.channel || msg.chatType !== 'p2p' || !current.allowed_open_ids.includes(msg.senderId))
@@ -95,14 +173,6 @@ export class Feishu {
         if (this.channel === ch) this.state = 'connected'
       },
     })
-    void ch.connect().then(
-      () => {
-        if (this.channel === ch) this.state = 'connected'
-      },
-      () => {
-        if (this.channel === ch) this.state = 'error'
-      },
-    )
   }
   register(mode: string) {
     check(!['waiting', 'starting', 'saving'].includes(this.registration?.status), '已有扫码配置正在进行', 409)

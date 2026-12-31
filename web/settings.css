@@ -167,22 +167,25 @@
 #model-dialog .dialog-actions { margin-top: 22px; }
 #model-dialog #model-error { margin-top: 16px; }
 
-.memory-documents-entry {
+.settings-action {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 16px;
   margin-top: 24px;
   padding-top: 22px;
   border-top: 1px solid var(--line);
 }
-.memory-documents-entry h4 { margin: 0 0 5px; }
-.memory-documents-entry p, #memory-document-hint {
+.settings-action h4 { margin: 0 0 5px; }
+.settings-action p, #memory-document-hint {
   margin: 0;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.6;
 }
-.memory-documents-entry button { flex: none; }
+.settings-action button { flex: none; }
+#restart-status:not(:empty) { margin-top: 6px; color: var(--success); }
+#restart-status.error:not(:empty) { color: var(--danger); }
 #memory-documents {
   width: min(740px, calc(100% - 24px));
   height: min(740px, calc(100dvh - 24px));
@@ -247,7 +250,7 @@
 @media (max-width: 700px) {
   #memory-documents { padding: 0 14px 16px; }
   #memory-documents .dialog-actions button { padding: 7px 9px; font-size: 13px; }
-  .memory-documents-entry { flex-wrap: wrap; gap: 10px; }
+  .settings-action { flex-wrap: wrap; gap: 10px; }
   #model-dialog.settings-dialog { width: calc(100% - 24px); height: calc(100dvh - 24px); max-height: calc(100dvh - 24px); }
   .settings-header { padding: 18px 20px 15px; }
   .settings-layout {

@@ -324,20 +324,27 @@
             <label class="capability-option" for="memory-personal"><span><strong>个人跨会话记忆</strong><small>按用户加载个人文档和记忆。网页可搜索本实例历史，飞书仅搜索同一用户的记录。</small></span><input id="memory-personal" type="checkbox" role="switch"></label>
             <div class="dialog-actions settings-panel-actions"><button class="primary" type="submit">保存更改</button></div>
           </form>
-          <div class="memory-documents-entry">
+          <div class="settings-action">
             <div><h4>记忆文档</h4><p>用 Markdown 编辑助手的行为和你的偏好，查看每日日记或恢复历史版本。</p></div>
             <button id="open-memory-documents" type="button" aria-haspopup="dialog" aria-controls="memory-documents">管理文档</button>
           </div>
         </section>
         <section id="panel-power" class="settings-panel" role="tabpanel" aria-labelledby="tab-power" hidden>
-          <div class="settings-panel-header"><div><h3 class="settings-panel-heading">后台运行</h3><p class="settings-panel-description">让飞书和浏览器任务在锁屏后继续运行。</p></div></div>
-          <p id="power-unavailable" class="settings-note" hidden>此设置适用于在 macOS 上运行的本地 Mini Harness。</p>
+          <div class="settings-panel-header"><div><h3 class="settings-panel-heading">后台运行</h3><p class="settings-panel-description">管理本机服务和自动睡眠设置。</p></div></div>
+          <p id="power-unavailable" class="settings-note" hidden>阻止自动睡眠仅适用于 macOS 上的本地 Mini Harness。</p>
           <form id="power-settings-form" hidden>
             <label class="capability-option" for="keep-awake"><span><strong>运行时阻止自动睡眠</strong><small>允许锁屏和屏幕熄灭，服务停止后恢复系统原有行为。</small></span><input id="keep-awake" type="checkbox" role="switch"></label>
             <p class="settings-note">合盖、手动睡眠和低电量仍可能暂停任务。需要操作桌面的任务请保持屏幕解锁。</p>
-            <p id="power-inactive" class="settings-note" role="status" hidden>已配置阻止自动睡眠，但当前未生效。请重新保存重试。</p>
-            <div class="dialog-actions settings-panel-actions"><button class="primary" type="submit">保存更改</button></div>
+            <p id="power-inactive" class="settings-note" role="status" hidden>阻止自动睡眠尚未生效，请关闭开关后重新开启。</p>
           </form>
+          <div class="settings-action" id="service-controls" hidden>
+            <div>
+              <h4>本地服务</h4>
+              <p>重启 Mini Harness 和本机 Worker，页面会自动重连。</p>
+              <p id="restart-status" role="status"></p>
+            </div>
+            <button id="restart-service" type="button">重启服务</button>
+          </div>
         </section>
         <section id="panel-feishu" class="settings-panel" role="tabpanel" aria-labelledby="tab-feishu" hidden>
           <div class="settings-panel-header">

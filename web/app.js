@@ -1922,6 +1922,38 @@ function showPowerSettings(data) {
   $("power-inactive").hidden = !data.enabled || data.active;
 }
 
+$("restart-service").addEventListener("click", async () => {
+  if (!confirm("确定重启 Mini Harness 和本机 Worker？连接会短暂中断，已暂停的任务可能无法继续。")) return;
+  const button = $("restart-service");
+  const status = $("restart-status");
+  button.disabled = true;
+  button.textContent = "正在重启…";
+  status.classList.remove("error");
+  status.textContent = "";
+  settingsStatus();
+  try {
+    const previous = await api("/ui/service/restart", { method: "POST" });
+    const deadline = Date.now() + 45000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const current = await api("/ui/service", { timeout: 2000 }).catch(() => null);
+      if (current?.can_restart && current.instance_id !== previous.instance_id) {
+        status.textContent = "服务已重启，本机 Worker 已全部连接。";
+        refresh();
+        return;
+      }
+    }
+    status.classList.add("error");
+    status.textContent = "重连超时，请检查 Mini Harness 是否已启动。";
+  } catch (error) {
+    status.classList.add("error");
+    status.textContent = error.status ? error.message : "未收到重启确认，请检查服务状态。";
+  } finally {
+    button.disabled = false;
+    button.textContent = "重启服务";
+  }
+});
+
 async function selectSettingsTab(name, focus = false) {
   activeSettingsTab = name;
   $("model-dialog").querySelector(".settings-content").scrollTop = 0;
@@ -1949,6 +1981,7 @@ async function selectSettingsTab(name, focus = false) {
   settingsStatus("正在读取设置…");
   try {
     const data = await api(path);
+    const service = name === "power" ? await api("/ui/service") : null;
     if (session !== settingsSession) return;
     if (name === "capabilities") {
       $("capability-view").checked = data.view;
@@ -1960,6 +1993,8 @@ async function selectSettingsTab(name, focus = false) {
       $("memory-personal").checked = data.personal;
     } else if (name === "power") {
       showPowerSettings(data);
+      $("service-controls").hidden = !service.can_restart;
+      if (!$("restart-service").disabled) $("restart-status").textContent = "";
     } else {
       showFeishuSettings(data);
     }
@@ -2008,11 +2043,14 @@ async function saveSettingsForm(event, name, body) {
     if (session === settingsSession) {
       if (name === "feishu") showFeishuSettings(data);
       if (name === "power") showPowerSettings(data);
-      if (activeSettingsTab === name) settingsStatus("更改已保存。");
+      else if (activeSettingsTab === name) settingsStatus("更改已保存。");
     }
     notice();
   } catch (error) {
-    if (session === settingsSession && activeSettingsTab === name) modelError(error.message);
+    if (session === settingsSession && name === "power") $("keep-awake").checked = !body.enabled;
+    if (session === settingsSession && activeSettingsTab === name) {
+      modelError(name === "power" ? "自动睡眠设置保存失败，请重试。" : error.message);
+    }
   } finally {
     tabs.forEach((tab) => { tab.disabled = false; });
     if (session === settingsSession) controls.forEach((control) => { control.disabled = false; });
@@ -2033,7 +2071,7 @@ $("memory-settings-form").addEventListener("submit", (event) => void saveSetting
   automatic: $("memory-automatic").checked,
   personal: $("memory-personal").checked,
 }));
-$("power-settings-form").addEventListener("submit", (event) => void saveSettingsForm(event, "power", {
+$("power-settings-form").addEventListener("change", (event) => void saveSettingsForm(event, "power", {
   enabled: $("keep-awake").checked,
 }));
 $("feishu-app-id").addEventListener("input", updateFeishuSecretHint);
